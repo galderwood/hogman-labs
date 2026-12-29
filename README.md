@@ -12,19 +12,22 @@ Everything in this repository runs strictly in user space against standard Hogma
 |---|---|---|---|
 | [`hogpool/`](hogpool/) | Multi-host HTTP/SSE compute router that pools local LLM servers (Ollama, `llama-server`, vLLM) across machines in a private pen with model-affinity routing, failover, and live peer eviction. | `api.sock` (`/shares`, `/members`, `/events`), `dial.sock`, `listen --http-identity` | Python 3.11+ stdlib only |
 | [`ticketsd/`](ticketsd/) | Peer-hosted SQLite WAL ticket and work-coordination daemon with verified peer RBAC, `owner != checker` verification rules, content-addressed artifact bundles, and SSE event streaming. | `listen --http-identity` (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`), `dial --http` | Python 3.11+ stdlib only |
+| [`hogman-auth-bridge/`](hogman-auth-bridge/) | Zero-dependency Go OIDC Identity Provider (`RS256` JWKS, PKCE `S256`, live `/v1/events` revocation) and optional `Remote-User` reverse proxy for zero-login self-hosted apps (Jellyfin, Immich, Tuwunel/Cinny, Forgejo, Navidrome, Filebrowser). | `share --identity-headers`, `api.sock` (`/members`, `/events`) | Go 1.24+ stdlib only |
 
 ## Requirements
 
 - [Hogman](https://hogman.network) `>= 0.2.12` (Linux or macOS for Unix-socket developer APIs)
-- Python 3.11+ (no third-party packages required)
+- Python 3.11+ (for `hogpool/` and `ticketsd/`, stdlib only)
+- Go 1.24+ (for `hogman-auth-bridge/`, stdlib only)
 
 ## Running the Test Suites
 
-Each project carries its own offline unit test suite using Python's standard `unittest` module:
+Each project carries its own offline unit test suite:
 
 ```sh
 PYTHONPATH=hogpool python3 -m unittest discover -s hogpool/tests -v
 PYTHONPATH=ticketsd python3 -m unittest discover -s ticketsd/tests -v
+(cd hogman-auth-bridge && go vet ./... && go test -race -v ./...)
 ```
 
 ## Contributing
