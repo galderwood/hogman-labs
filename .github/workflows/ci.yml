@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      run_tests: ${{ steps.filter.outputs.run_tests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths (fail-closed)
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          head_sha="${{ github.event.pull_request.head.sha }}"
+          changed="$(git diff --name-only "$base_sha...$head_sha")"
+          if [ -z "$changed" ]; then
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          run_tests="false"
+          while IFS= read -r path; do
+            case "$path" in
+              *.md|LICENSE|.gitignore) ;;
+              *) run_tests="true"; break ;;
+            esac
+          done <<< "$changed"
+          echo "run_tests=$run_tests" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: python-tests
+    needs: changes
+    if: needs.changes.outputs.run_tests == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Byte-compile Python sources
+        run: |
+          python3 -m compileall -q hogpool ticketsd
+      - name: Run hogpool unit tests
+        run: |
+          PYTHONPATH=hogpool python3 -W error::RuntimeWarning -m unittest discover -s hogpool/tests -v
+      - name: Run ticketsd unit tests
+        run: |
+          PYTHONPATH=ticketsd python3 -W error::RuntimeWarning -m unittest discover -s ticketsd/tests -v
+
+  ci:
+    name: ci
+    needs: [changes, tests]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required job outcomes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "changes job did not succeed: ${{ needs.changes.result }}" >&2
+            exit 1
+          fi
+          if [ "${{ needs.changes.outputs.run_tests }}" = "true" ] && [ "${{ needs.tests.result }}" != "success" ]; then
+            echo "tests job did not succeed: ${{ needs.tests.result }}" >&2
+            exit 1
+          fi
+          echo "All required checks passed."

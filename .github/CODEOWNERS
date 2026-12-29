@@ -1,0 +1,3 @@
+# Require maintainer approval for CI workflows and security policy changes.
+/.github/    @celtiberi
+/SECURITY.md @celtiberi
