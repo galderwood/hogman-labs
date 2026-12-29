@@ -18,7 +18,8 @@ jobs:
     name: changes
     runs-on: ubuntu-latest
     outputs:
-      run_tests: ${{ steps.filter.outputs.run_tests }}
+      run_python: ${{ steps.filter.outputs.run_python }}
+      run_go: ${{ steps.filter.outputs.run_go }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,29 +30,35 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            echo "run_python=true" >> "$GITHUB_OUTPUT"
+            echo "run_go=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           base_sha="${{ github.event.pull_request.base.sha }}"
           head_sha="${{ github.event.pull_request.head.sha }}"
           changed="$(git diff --name-only "$base_sha...$head_sha")"
           if [ -z "$changed" ]; then
-            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            echo "run_python=true" >> "$GITHUB_OUTPUT"
+            echo "run_go=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          run_tests="false"
+          run_python="false"
+          run_go="false"
           while IFS= read -r path; do
             case "$path" in
               *.md|LICENSE|.gitignore) ;;
-              *) run_tests="true"; break ;;
+              hogpool/*|ticketsd/*) run_python="true" ;;
+              hogman-auth-bridge/*) run_go="true" ;;
+              *) run_python="true"; run_go="true"; break ;;
             esac
           done <<< "$changed"
-          echo "run_tests=$run_tests" >> "$GITHUB_OUTPUT"
+          echo "run_python=$run_python" >> "$GITHUB_OUTPUT"
+          echo "run_go=$run_go" >> "$GITHUB_OUTPUT"
 
   tests:
     name: python-tests
     needs: changes
-    if: needs.changes.outputs.run_tests == 'true'
+    if: needs.changes.outputs.run_python == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -72,9 +79,26 @@ jobs:
         run: |
           PYTHONPATH=ticketsd python3 -W error::RuntimeWarning -m unittest discover -s ticketsd/tests -v
 
+  go-tests:
+    name: go-tests
+    needs: changes
+    if: needs.changes.outputs.run_go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: hogman-auth-bridge/go.mod
+      - name: Vet, race-test, and build hogman-auth-bridge
+        working-directory: hogman-auth-bridge
+        run: |
+          go vet ./...
+          go test -race -v ./...
+          go build .
+
   ci:
     name: ci
-    needs: [changes, tests]
+    needs: [changes, tests, go-tests]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -86,8 +110,12 @@ jobs:
             echo "changes job did not succeed: ${{ needs.changes.result }}" >&2
             exit 1
           fi
-          if [ "${{ needs.changes.outputs.run_tests }}" = "true" ] && [ "${{ needs.tests.result }}" != "success" ]; then
-            echo "tests job did not succeed: ${{ needs.tests.result }}" >&2
+          if [ "${{ needs.changes.outputs.run_python }}" = "true" ] && [ "${{ needs.tests.result }}" != "success" ]; then
+            echo "python-tests job did not succeed: ${{ needs.tests.result }}" >&2
+            exit 1
+          fi
+          if [ "${{ needs.changes.outputs.run_go }}" = "true" ] && [ "${{ needs.go-tests.result }}" != "success" ]; then
+            echo "go-tests job did not succeed: ${{ needs.go-tests.result }}" >&2
             exit 1
           fi
           echo "All required checks passed."

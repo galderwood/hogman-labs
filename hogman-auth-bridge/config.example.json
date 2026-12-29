@@ -1,0 +1,36 @@
+{
+  "api_socket": "",
+  "signing_key_path": "/var/lib/hogman-auth-bridge/oidc-rs256.pem",
+  "apps": [
+    {
+      "name": "movies",
+      "pen": "home-pen",
+      "listen": "127.0.0.1:8097",
+      "public_origin": "https://movies--home-pen.p.hogpen.network",
+      "upstream": "http://127.0.0.1:8096",
+      "sub_mode": "auto",
+      "admin_handles": ["alice"],
+      "oidc": {
+        "prefix": "/_hogman-oidc",
+        "client_id": "jellyfin",
+        "client_secret_file": "/var/lib/hogman-auth-bridge/jellyfin-secret",
+        "redirect_uris": [
+          "https://movies--home-pen.p.hogpen.network/sso/OID/redirect/hogman",
+          "https://movies--home-pen.p.hogpen.network/sso/OID/r/hogman"
+        ],
+        "user_role": "jellyfin_user",
+        "admin_role": "jellyfin_admin"
+      }
+    },
+    {
+      "name": "music",
+      "pen": "home-pen",
+      "listen": "127.0.0.1:4534",
+      "public_origin": "https://music--home-pen.p.hogpen.network",
+      "upstream": "http://127.0.0.1:4533",
+      "header_auth": {
+        "user_header": "Remote-User"
+      }
+    }
+  ]
+}
