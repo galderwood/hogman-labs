@@ -65,6 +65,38 @@ func NewAppHandler(app *AppConfig, dir *DirectoryCache, key *SigningKey) *AppHan
 				log.Printf("[%s] upstream proxy error %s %s: %v", app.Name, r.Method, r.URL.Path, err)
 				http.Error(w, "upstream unavailable", http.StatusBadGateway)
 			},
+			ModifyResponse: func(resp *http.Response) error {
+				if app.AutoLogin == nil || resp.Request == nil {
+					return nil
+				}
+				reqPath := resp.Request.URL.Path
+				if app.AutoLogin.isLogoutPath(reqPath) {
+					clearCookie := &http.Cookie{
+						Name:     app.AutoLogin.CookieName,
+						Value:    "",
+						Path:     "/",
+						MaxAge:   -1,
+						HttpOnly: true,
+						Secure:   true,
+						SameSite: http.SameSiteLaxMode,
+					}
+					resp.Header.Add("Set-Cookie", clearCookie.String())
+					return nil
+				}
+				if resp.StatusCode >= 200 && resp.StatusCode < 400 && app.AutoLogin.isCallbackPath(reqPath) {
+					setCookie := &http.Cookie{
+						Name:     app.AutoLogin.CookieName,
+						Value:    "1",
+						Path:     "/",
+						HttpOnly: true,
+						Secure:   true,
+						SameSite: http.SameSiteLaxMode,
+					}
+					resp.Header.Add("Set-Cookie", setCookie.String())
+					resp.Header.Set("Cache-Control", "no-store")
+				}
+				return nil
+			},
 		}
 		h.proxy = rp
 	}
@@ -86,6 +118,43 @@ func stripUntrustedProxyHeaders(hdr http.Header) {
 	}
 }
 
+func (h *AppHandler) verifyHogmanPeer(r *http.Request) (Member, bool, bool) {
+	share := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Hogman-Share")))
+	if h.app.ExpectedShareFQDN != "" && share != h.app.ExpectedShareFQDN {
+		return Member{}, false, true
+	}
+	peerID := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Hogman-Peer-Id")))
+	if !hex64Re.MatchString(peerID) {
+		return Member{}, false, false
+	}
+	member, ok := h.dir.Lookup(h.app.Pen, peerID)
+	return member, ok, false
+}
+
+func (h *AppHandler) shouldAutoLoginRedirect(r *http.Request) bool {
+	al := h.app.AutoLogin
+	if al == nil || r.Method != http.MethodGet || !al.isTriggerPath(r.URL.Path) {
+		return false
+	}
+	if al.BypassQueryParam != "" {
+		v := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(al.BypassQueryParam)))
+		if v == "1" || v == "true" {
+			return false
+		}
+	}
+	if dest := strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")); dest != "" && !strings.EqualFold(dest, "document") {
+		return false
+	}
+	if !strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
+		return false
+	}
+	if c, err := r.Cookie(al.CookieName); err == nil && c.Value == "1" {
+		return false
+	}
+	_, ok, shareMismatch := h.verifyHogmanPeer(r)
+	return ok && !shareMismatch
+}
+
 func (h *AppHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.oidc != nil && (r.URL.Path == h.app.OIDC.Prefix || strings.HasPrefix(r.URL.Path, h.app.OIDC.Prefix+"/")) {
 		h.oidc.ServeHTTP(w, r)
@@ -96,14 +165,18 @@ func (h *AppHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.shouldAutoLoginRedirect(r) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, h.app.AutoLogin.StartPath, http.StatusFound)
+		return
+	}
+
 	if h.app.HeaderAuth != nil {
-		peerID := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Hogman-Peer-Id")))
-		share := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Hogman-Share")))
-		if h.app.ExpectedShareFQDN != "" && share != h.app.ExpectedShareFQDN {
+		member, ok, shareMismatch := h.verifyHogmanPeer(r)
+		if shareMismatch {
 			http.Error(w, "forbidden: share mismatch", http.StatusForbidden)
 			return
 		}
-		member, ok := h.dir.Lookup(h.app.Pen, peerID)
 		if !ok {
 			if h.app.HeaderAuth.RequireAuth != nil && *h.app.HeaderAuth.RequireAuth {
 				http.Error(w, "forbidden: unknown or unauthenticated Hogman peer", http.StatusForbidden)

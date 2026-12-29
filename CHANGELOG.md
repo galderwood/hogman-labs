@@ -5,7 +5,7 @@ All notable changes to `hogman-labs` are documented in this file.
 ## [Unreleased]
 
 ### Added
-- `hogman-auth-bridge/`: zero-dependency Go OIDC Identity Provider (`RS256` JWKS, PKCE `S256`, `client_secret_basic`/`client_secret_post`, live `api.sock /v1/events` revocation) and reverse proxy (trusted `X-Forwarded-Proto`/`X-Forwarded-Host` + optional `Remote-User` header auth), with race-tested unit/integration suite (`go test -race ./...`) wired into CI.
+- `hogman-auth-bridge/`: zero-dependency Go OIDC Identity Provider (`RS256` JWKS, PKCE `S256`, `client_secret_basic`/`client_secret_post`, live `api.sock /v1/events` revocation), reverse proxy (trusted `X-Forwarded-Proto`/`X-Forwarded-Host` + optional `Remote-User` header auth), and optional zero-click `auto_login` redirect/cookie lifecycle, with race-tested unit/integration suite (`go test -race ./...`) wired into CI.
 
 ## [0.1.0] - 2026-12-29
 

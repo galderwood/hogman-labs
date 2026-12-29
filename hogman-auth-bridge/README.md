@@ -10,6 +10,7 @@ It lets self-hosted web apps inside a private Hogman pen sign in pen members aut
    - Implements Discovery (`/.well-known/openid-configuration`), RS256 JWKS (`/jwks.json`), Authorization Code flow (`/authorize`), single-use codes with PKCE `S256` and `client_secret_basic`/`client_secret_post` (`/token`), and `/userinfo`.
    - Emits `sub`, `preferred_username`, `name`, `email`, `roles`, `groups`, `nonce`, and `at_hash`.
    - Watches Hogman's `api.sock` `/v1/events` stream and immediately revokes pending codes and active access tokens if a peer is kicked.
+   - Optional **`auto_login`** mode: redirects uncookied top-level HTML page loads from verified Hogman peers straight into the app's OIDC start URL, sets an `HttpOnly; Secure; SameSite=Lax` session cookie on the OIDC callback response (preventing loops on reloads and callback iframes), and clears that cookie on logout paths (e.g. `POST /Sessions/Logout`) so the next page reload signs back in automatically (`?no_sso=1` bypasses it for manual login).
 2. **Built-in Reverse Proxy + Optional `Remote-User` Header Auth:** Sits directly between `hogman share ... --identity-headers` and your local app (`127.0.0.1:<port>`):
    - Strips untrusted inbound `X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, and `X-WEBAUTH-*` headers and never injects `X-Forwarded-For`.
    - Injects trusted `X-Forwarded-Proto: https` and `X-Forwarded-Host: <share-fqdn>` (and optionally preserves `Host: <share-fqdn>` so apps build correct `https://` OIDC redirect URIs without adding `127.0.0.1` to `KnownProxies`).

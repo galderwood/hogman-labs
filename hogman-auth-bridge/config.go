@@ -16,6 +16,7 @@ import (
 var (
 	hex64Re      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	headerNameRe = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	cookieNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 )
 
 // Config is the top-level configuration file for hogman-auth-bridge.
@@ -69,6 +70,8 @@ type AppConfig struct {
 	OIDC *OIDCAppConfig `json:"oidc,omitempty"`
 	// HeaderAuth enables trusted reverse-proxy header injection (e.g. Remote-User) on proxied requests.
 	HeaderAuth *HeaderAuthConfig `json:"header_auth,omitempty"`
+	// AutoLogin enables zero-click browser OIDC sign-in on top-level page loads.
+	AutoLogin *AutoLoginConfig `json:"auto_login,omitempty"`
 
 	// Derived normalized fields populated by validate().
 	publicHost   string
@@ -114,6 +117,35 @@ type HeaderAuthConfig struct {
 	StripHeaders []string `json:"strip_headers,omitempty"`
 	// RequireAuth fails closed with 403 if X-Hogman-Peer-Id is missing or unknown (default true).
 	RequireAuth *bool `json:"require_auth,omitempty"`
+}
+
+// AutoLoginConfig enables zero-click browser OIDC sign-in on top-level page loads.
+// When a verified Hogman peer loads a trigger path without the HttpOnly session cookie
+// (and without the bypass query param), the bridge immediately redirects to StartPath.
+// On a 2xx/3xx upstream response from CallbackPathPrefix, the bridge sets the session cookie
+// so subsequent reloads and embedded callback iframes pass straight through without looping.
+// On any request matching LogoutPaths, the bridge clears the session cookie so the next page
+// reload signs back in automatically.
+type AutoLoginConfig struct {
+	// StartPath is the relative path that starts OIDC sign-in (e.g. "/sso/OID/start/hogman").
+	StartPath string `json:"start_path"`
+	// CallbackPathPrefix is the OIDC callback path prefix whose 2xx/3xx response sets the cookie
+	// (e.g. "/sso/OID/redirect/").
+	CallbackPathPrefix string `json:"callback_path_prefix"`
+	// TriggerPaths lists exact GET document paths that redirect to StartPath when uncookied
+	// (default: ["/", "/web/", "/web/index.html"]).
+	TriggerPaths []string `json:"trigger_paths,omitempty"`
+	// LogoutPaths lists exact paths (case-insensitive) whose responses clear the session cookie
+	// (e.g. ["/Sessions/Logout"]).
+	LogoutPaths []string `json:"logout_paths,omitempty"`
+	// CookieName is the HttpOnly Secure SameSite=Lax session cookie name (default "hogman_sso_session").
+	CookieName string `json:"cookie_name,omitempty"`
+	// BypassQueryParam disables auto-login redirect when set to "1" or "true" (default "no_sso").
+	BypassQueryParam string `json:"bypass_query_param,omitempty"`
+
+	triggerSet    map[string]struct{}
+	callbackLower string
+	logoutSet     map[string]struct{}
 }
 
 func resolveDefaultAPISocket() string {
@@ -314,6 +346,14 @@ func (a *AppConfig) validate() error {
 			return fmt.Errorf("header_auth: %w", err)
 		}
 	}
+	if a.AutoLogin != nil {
+		if a.upstreamURL == nil {
+			return errors.New("auto_login requires upstream")
+		}
+		if err := a.AutoLogin.validate(); err != nil {
+			return fmt.Errorf("auto_login: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -389,6 +429,80 @@ func (h *HeaderAuthConfig) validate() error {
 		h.RequireAuth = &v
 	}
 	return nil
+}
+
+func validateRelPath(label, p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return "", fmt.Errorf("%s must be a single-slash relative path, got %q", label, p)
+	}
+	return p, nil
+}
+
+func (al *AutoLoginConfig) validate() error {
+	var err error
+	if al.StartPath, err = validateRelPath("start_path", al.StartPath); err != nil {
+		return err
+	}
+	if al.CallbackPathPrefix, err = validateRelPath("callback_path_prefix", al.CallbackPathPrefix); err != nil {
+		return err
+	}
+	al.callbackLower = strings.ToLower(al.CallbackPathPrefix)
+
+	if len(al.TriggerPaths) == 0 {
+		al.TriggerPaths = []string{"/", "/web/", "/web/index.html"}
+	}
+	al.triggerSet = make(map[string]struct{}, len(al.TriggerPaths))
+	for i, raw := range al.TriggerPaths {
+		p, err := validateRelPath("trigger_paths", raw)
+		if err != nil {
+			return err
+		}
+		if strings.EqualFold(p, al.StartPath) {
+			return fmt.Errorf("trigger_paths must not include start_path %q", al.StartPath)
+		}
+		al.TriggerPaths[i] = p
+		al.triggerSet[p] = struct{}{}
+	}
+
+	al.logoutSet = make(map[string]struct{}, len(al.LogoutPaths))
+	for i, raw := range al.LogoutPaths {
+		p, err := validateRelPath("logout_paths", raw)
+		if err != nil {
+			return err
+		}
+		al.LogoutPaths[i] = p
+		al.logoutSet[strings.ToLower(p)] = struct{}{}
+	}
+
+	if strings.TrimSpace(al.CookieName) == "" {
+		al.CookieName = "hogman_sso_session"
+	} else {
+		al.CookieName = strings.TrimSpace(al.CookieName)
+	}
+	if !cookieNameRe.MatchString(al.CookieName) {
+		return fmt.Errorf("invalid cookie_name %q", al.CookieName)
+	}
+	if strings.TrimSpace(al.BypassQueryParam) == "" {
+		al.BypassQueryParam = "no_sso"
+	} else {
+		al.BypassQueryParam = strings.TrimSpace(al.BypassQueryParam)
+	}
+	return nil
+}
+
+func (al *AutoLoginConfig) isTriggerPath(path string) bool {
+	_, ok := al.triggerSet[path]
+	return ok
+}
+
+func (al *AutoLoginConfig) isCallbackPath(path string) bool {
+	return strings.HasPrefix(strings.ToLower(path), al.callbackLower)
+}
+
+func (al *AutoLoginConfig) isLogoutPath(path string) bool {
+	_, ok := al.logoutSet[strings.ToLower(path)]
+	return ok
 }
 
 func (a *AppConfig) isAdmin(m Member) bool {

@@ -20,6 +20,12 @@
         ],
         "user_role": "jellyfin_user",
         "admin_role": "jellyfin_admin"
+      },
+      "auto_login": {
+        "start_path": "/sso/OID/start/hogman",
+        "callback_path_prefix": "/sso/OID/redirect/",
+        "trigger_paths": ["/", "/web/", "/web/index.html"],
+        "logout_paths": ["/Sessions/Logout"]
       }
     },
     {

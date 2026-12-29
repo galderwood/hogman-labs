@@ -599,3 +599,176 @@ func TestHeaderAuthModeAndSubFallback(t *testing.T) {
 		t.Fatalf("unexpected header auth result: %+v", got)
 	}
 }
+
+func TestAutoLoginRedirectCookieAndLogout(t *testing.T) {
+	api := startMockHogmanAPI(t, []Member{
+		{Handle: "alice", DeviceName: "laptop", PeerID: testPeerAlice},
+	})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sso/OID/redirect/hogman":
+			if r.URL.Query().Get("fail") == "1" {
+				http.Error(w, "oidc failed", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("logging in"))
+		case "/Sessions/Logout", "/sessions/logout":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("app:" + r.URL.Path))
+		}
+	}))
+	defer upstream.Close()
+
+	// Reject protocol-relative start_path and self-looping trigger_paths.
+	badCfg := Config{
+		APISocket: api.sockPath,
+		Apps: []AppConfig{{
+			Name:         "movies",
+			Pen:          "demo",
+			Listen:       "127.0.0.1:18099",
+			PublicOrigin: "https://movies--demo.p.hogpen.network",
+			Upstream:     upstream.URL,
+			AutoLogin: &AutoLoginConfig{
+				StartPath:          "//evil.example/start",
+				CallbackPathPrefix: "/sso/OID/redirect/",
+			},
+		}},
+	}
+	if err := badCfg.Validate(); err == nil {
+		t.Fatalf("expected protocol-relative start_path rejection")
+	}
+	badCfg.Apps[0].AutoLogin.StartPath = "/"
+	if err := badCfg.Validate(); err == nil {
+		t.Fatalf("expected self-loop trigger/start_path rejection")
+	}
+
+	cfg := Config{
+		APISocket: api.sockPath,
+		Apps: []AppConfig{{
+			Name:         "movies",
+			Pen:          "demo",
+			Listen:       "127.0.0.1:18099",
+			PublicOrigin: "https://movies--demo.p.hogpen.network",
+			Upstream:     upstream.URL,
+			AutoLogin: &AutoLoginConfig{
+				StartPath:          "/sso/OID/start/hogman",
+				CallbackPathPrefix: "/sso/OID/redirect/",
+				TriggerPaths:       []string{"/", "/web/", "/web/index.html"},
+				LogoutPaths:        []string{"/Sessions/Logout"},
+			},
+		}},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+
+	dir := NewDirectoryCache(api.sockPath, nil)
+	if err := dir.Refresh(context.Background(), "demo"); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(NewAppHandler(&cfg.Apps[0], dir, nil))
+	defer ts.Close()
+
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	newBrowserReq := func(method, path string) *http.Request {
+		req, _ := http.NewRequest(method, ts.URL+path, nil)
+		req.Header.Set("X-Hogman-Peer-Id", testPeerAlice)
+		req.Header.Set("X-Hogman-Share", "movies--demo.p.hogpen.network")
+		req.Header.Set("Accept", "text/html,application/xhtml+xml")
+		req.Header.Set("Sec-Fetch-Dest", "document")
+		return req
+	}
+
+	// 1. Verified uncookied browser hitting "/" or "/web/index.html" redirects 302 -> StartPath.
+	for _, p := range []string{"/", "/web/", "/web/index.html"} {
+		resp, err := noFollow.Do(newBrowserReq("GET", p))
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/sso/OID/start/hogman" {
+			t.Fatalf("GET %s: expected 302 -> /sso/OID/start/hogman, got %d %q", p, resp.StatusCode, resp.Header.Get("Location"))
+		}
+		if resp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET %s: expected Cache-Control: no-store, got %q", p, resp.Header.Get("Cache-Control"))
+		}
+	}
+
+	// 2. Unverified peer must NOT redirect.
+	unauthReq, _ := http.NewRequest("GET", ts.URL+"/", nil)
+	unauthReq.Header.Set("Accept", "text/html")
+	if resp, err := noFollow.Do(unauthReq); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected unverified peer pass-through 200, got err=%v resp=%v", err, resp)
+	}
+
+	// 3. Callback iframe (Sec-Fetch-Dest: iframe) must NOT redirect.
+	iframeReq := newBrowserReq("GET", "/web/index.html")
+	iframeReq.Header.Set("Sec-Fetch-Dest", "iframe")
+	if resp, err := noFollow.Do(iframeReq); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected iframe pass-through 200, got err=%v resp=%v", err, resp)
+	}
+
+	// 4. Non-HTML API client (Accept: application/json) must NOT redirect.
+	apiReq := newBrowserReq("GET", "/")
+	apiReq.Header.Set("Accept", "application/json")
+	apiReq.Header.Del("Sec-Fetch-Dest")
+	if resp, err := noFollow.Do(apiReq); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected JSON client pass-through 200, got err=%v resp=%v", err, resp)
+	}
+
+	// 5. Explicit bypass query param (?no_sso=1) must NOT redirect.
+	if resp, err := noFollow.Do(newBrowserReq("GET", "/web/index.html?no_sso=1")); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected ?no_sso=1 pass-through 200, got err=%v resp=%v", err, resp)
+	}
+
+	// 6. Failed OIDC callback (500) must NOT set the session cookie.
+	failCbResp, err := noFollow.Do(newBrowserReq("GET", "/sso/OID/redirect/hogman?fail=1"))
+	if err != nil || failCbResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 callback, got err=%v resp=%v", err, failCbResp)
+	}
+	failCbResp.Body.Close()
+	if len(failCbResp.Cookies()) != 0 {
+		t.Fatalf("failed callback must not set session cookie, got %+v", failCbResp.Cookies())
+	}
+
+	// 7. Successful OIDC callback (200) sets HttpOnly Secure SameSite=Lax session cookie.
+	cbResp, err := noFollow.Do(newBrowserReq("GET", "/sso/OID/redirect/hogman?code=ok"))
+	if err != nil || cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 callback, got err=%v resp=%v", err, cbResp)
+	}
+	cbResp.Body.Close()
+	var sessCookie *http.Cookie
+	for _, c := range cbResp.Cookies() {
+		if c.Name == "hogman_sso_session" {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || sessCookie.Value != "1" || !sessCookie.HttpOnly || !sessCookie.Secure || sessCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("unexpected session cookie: %+v", sessCookie)
+	}
+
+	// 8. Reloading /web/index.html WITH session cookie passes straight through (no loop).
+	reloadReq := newBrowserReq("GET", "/web/index.html")
+	reloadReq.AddCookie(sessCookie)
+	if resp, err := noFollow.Do(reloadReq); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected cookied reload 200, got err=%v resp=%v", err, resp)
+	}
+
+	// 9. POST /sessions/logout (case-insensitive) clears the cookie with Max-Age=0.
+	logoutReq := newBrowserReq("POST", "/sessions/logout")
+	logoutReq.AddCookie(sessCookie)
+	logoutResp, err := noFollow.Do(logoutReq)
+	if err != nil || logoutResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 logout, got err=%v resp=%v", err, logoutResp)
+	}
+	logoutResp.Body.Close()
+	setCookieHdr := logoutResp.Header.Get("Set-Cookie")
+	if !strings.Contains(setCookieHdr, "hogman_sso_session=") || !strings.Contains(setCookieHdr, "Max-Age=0") || !strings.Contains(setCookieHdr, "HttpOnly") {
+		t.Fatalf("expected logout to clear cookie with Max-Age=0, got %q", setCookieHdr)
+	}
+}
