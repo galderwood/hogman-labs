@@ -9,9 +9,9 @@ import (
 	"syscall"
 )
 
-func execHogmanConnectStdio(hogmanBin string, args []string) error {
-	argv := append([]string{hogmanBin}, args...)
-	return syscall.Exec(hogmanBin, argv, os.Environ())
+func execBinary(bin string, args []string) error {
+	argv := append([]string{bin}, args...)
+	return syscall.Exec(bin, argv, os.Environ())
 }
 
 func writeSSHConfigFiles(sshAddonDir, addonCfgPath, sshDir, userCfgPath, backupPath string, snippet []byte) error {

@@ -9,8 +9,8 @@ import (
 	"os/exec"
 )
 
-func execHogmanConnectStdio(hogmanBin string, args []string) error {
-	cmd := exec.Command(hogmanBin, args...)
+func execBinary(bin string, args []string) error {
+	cmd := exec.Command(bin, args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

@@ -977,7 +977,9 @@ func (s *SSHServer) runSFTP(ctx context.Context, id PeerIdentity, reqUser string
 	}
 
 	done := make(chan struct{})
+	cancelDone := make(chan struct{})
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
 			_ = srv.Close()
@@ -987,13 +989,16 @@ func (s *SSHServer) runSFTP(ctx context.Context, id PeerIdentity, reqUser string
 
 	serveErr := srv.Serve()
 	close(done)
-	_ = srv.Close()
+	<-cancelDone
 
 	exitCode := 0
 	if serveErr != nil && !errors.Is(serveErr, io.EOF) {
 		exitCode = 1
 	}
+	// Send exit-status BEFORE closing srv (pkg/sftp's srv.Close closes the underlying ssh.Channel;
+	// OpenSSH 9+ SFTP-mode scp exits 1 if exit-status=0 is not received before channel close).
 	sendExitStatus(ch, exitCode)
+	_ = srv.Close()
 
 	evClose := s.baseAuditEvent(id, "session_end", "")
 	evClose.RequestedUser = reqUser

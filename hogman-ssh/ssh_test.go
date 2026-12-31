@@ -1203,3 +1203,107 @@ func TestPTYCleanExitDrainsLargeOutputUnderSlowClient(t *testing.T) {
 		t.Fatalf("PTY output mismatch/truncated under slow client: got len=%d want len=%d (suffix=%q)", len(got), len(want), tail)
 	}
 }
+
+// TestSFTPSendsExitStatusZeroBeforeChannelClose verifies that runSFTP delivers an
+// SSH "exit-status" = 0 request BEFORE closing the underlying SSH channel (required by
+// OpenSSH 9+ SFTP-mode scp so uploads/downloads exit 0 rather than 1).
+func TestSFTPSendsExitStatusZeroBeforeChannelClose(t *testing.T) {
+	srv, sockPath, key, hostPub, _ := startTestServer(t, "", ServerOptions{
+		KillGrace:         400 * time.Millisecond,
+		KeepaliveInterval: 10 * time.Second,
+	})
+	srv.homeDir = shortTempDir(t)
+
+	id := makeIdentity(testGroupA, "home-server", testPeer1, strPtr(testMember1), strPtr("alice"), strPtr("laptop"), time.Now().Unix())
+	cli, _, err := dialSSHWithPreamble(t, sockPath, key, id, "alice", hostPub, nil)
+	if err != nil {
+		t.Fatalf("dialSSHWithPreamble: %v", err)
+	}
+	defer cli.Close()
+
+	ch, reqs, err := cli.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatalf("OpenChannel(session): %v", err)
+	}
+	defer ch.Close()
+
+	ok, err := ch.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{"sftp"}))
+	if err != nil || !ok {
+		t.Fatalf("SendRequest(subsystem sftp) failed: ok=%v err=%v", ok, err)
+	}
+
+	// Watch channel requests concurrently and capture exit-status before reqs closes.
+	exitCh := make(chan uint32, 1)
+	reqsClosed := make(chan struct{})
+	go func() {
+		defer close(reqsClosed)
+		for req := range reqs {
+			if req.Type == "exit-status" && len(req.Payload) == 4 {
+				exitCh <- binary.BigEndian.Uint32(req.Payload)
+			}
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		}
+	}()
+
+	// Wrap ch so sftp.NewClientPipe closing its writer only sends SSH_MSG_CHANNEL_EOF
+	// (matching OpenSSH sftp/scp), keeping the channel open to receive exit-status!
+	rw := struct {
+		io.Reader
+		io.WriteCloser
+	}{
+		Reader: ch,
+		WriteCloser: writeCloseFunc{
+			Writer: ch,
+			closeF: ch.CloseWrite,
+		},
+	}
+
+	sftpCli, err := sftp.NewClientPipe(rw.Reader, rw.WriteCloser)
+	if err != nil {
+		t.Fatalf("sftp.NewClientPipe: %v", err)
+	}
+
+	// Perform a real relative-path upload + read (matching `scp file host:test.txt`)
+	f, err := sftpCli.Create("upload.txt")
+	if err != nil {
+		t.Fatalf("sftp Create: %v", err)
+	}
+	if _, err := io.WriteString(f, "hello-scp-exit-0"); err != nil {
+		t.Fatalf("sftp Write: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("sftp File.Close: %v", err)
+	}
+	gotDisk, err := os.ReadFile(filepath.Join(srv.homeDir, "upload.txt"))
+	if err != nil || string(gotDisk) != "hello-scp-exit-0" {
+		t.Fatalf("uploaded file mismatch: err=%v data=%q", err, string(gotDisk))
+	}
+
+	// Close SFTP client cleanly (triggers CloseWrite -> server Serve() sees EOF)
+	if err := sftpCli.Close(); err != nil {
+		t.Fatalf("sftpCli.Close: %v", err)
+	}
+
+	select {
+	case <-reqsClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SFTP channel requests to close")
+	}
+	select {
+	case code := <-exitCh:
+		if code != 0 {
+			t.Fatalf("expected SFTP exit-status 0, got %d", code)
+		}
+	default:
+		t.Fatal("SSH channel closed WITHOUT sending exit-status before close (causes OpenSSH scp rc=1!)")
+	}
+}
+
+type writeCloseFunc struct {
+	io.Writer
+	closeF func() error
+}
+
+func (w writeCloseFunc) Close() error { return w.closeF() }

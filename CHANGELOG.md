@@ -4,6 +4,9 @@ All notable changes to `hogman-labs` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- `hogman-ssh/`: send SSH `exit-status` before `sftp.Server.Close()` in `runSFTP` so OpenSSH 9+ SFTP-mode `scp` exits `0` instead of `1` after transferring files cleanly, and replace the process via `syscall.Exec` on Unix in zero-setup direct mode (`runDirect`).
+
 ### Changed
 - Added a `Hogman Features Used` section to all 8 project READMEs (`penhq`, `hogman-auth-bridge`, `hogman-exit`, `hogman-sandbox`, `hogman-ssh`, `hogman-webhook`, `hogpool`, `ticketsd`) highlighting the exact Hogman primitives each tool builds on.
 - `README.md`: compacted the `Projects` directory into a one-line-per-project alphabetical bullet list (name link + short description) so it stays readable at scale.
