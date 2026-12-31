@@ -13,11 +13,12 @@ Everything in this repository runs strictly in user space against standard Hogma
 | [`hogpool/`](hogpool/) | Multi-host HTTP/SSE compute router that pools local LLM servers (Ollama, `llama-server`, vLLM) across machines in a private pen with model-affinity routing, failover, and live peer eviction. | `api.sock` (`/shares`, `/members`, `/events`), `dial.sock`, `listen --http-identity` | Python 3.11+ stdlib only |
 | [`ticketsd/`](ticketsd/) | Peer-hosted SQLite WAL ticket and work-coordination daemon with verified peer RBAC, `owner != checker` verification rules, content-addressed artifact bundles, and SSE event streaming. | `listen --http-identity` (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`), `dial --http` | Python 3.11+ stdlib only |
 | [`hogman-auth-bridge/`](hogman-auth-bridge/) | Zero-dependency Go OIDC Identity Provider (`RS256` JWKS, PKCE `S256`, live `/v1/events` revocation) and optional `Remote-User` reverse proxy for zero-login self-hosted apps (Jellyfin, Immich, Tuwunel/Cinny, Forgejo, Navidrome, Filebrowser). | `share --identity-headers`, `api.sock` (`/members`, `/events`) | Go 1.24+ stdlib only |
+| [`penhq/`](penhq/) | Hogman-native team headquarters with org/roles/DND, versioned project briefs (`ETag`/`304`), tickets (`T-n`) with leases, CAS, `owner != checker`, dependency unblocking, human approvals, decisions (`D-n`), FTS5 search, SHA-256 artifacts, zero-login Web UI, `GET /v1` API index, and PO Box wakes (`penhq watch`). | `ALPN_WEB` loopback identity, `listeners` (`http_identity`), `connects`, `api.sock` (`/members`, `/messages`), `inbox --watch` | Python 3.11+ stdlib only |
 
 ## Requirements
 
-- [Hogman](https://hogman.network) `>= 0.2.12` (Linux or macOS for Unix-socket developer APIs)
-- Python 3.11+ (for `hogpool/` and `ticketsd/`, stdlib only)
+- [Hogman](https://hogman.network) `>= 0.2.12` (`>= 0.2.15` for `penhq/`)
+- Python 3.11+ (for `hogpool/`, `ticketsd/`, and `penhq/`, stdlib only)
 - Go 1.24+ (for `hogman-auth-bridge/`, stdlib only)
 
 ## Running the Test Suites
@@ -27,6 +28,7 @@ Each project carries its own offline unit test suite:
 ```sh
 PYTHONPATH=hogpool python3 -m unittest discover -s hogpool/tests -v
 PYTHONPATH=ticketsd python3 -m unittest discover -s ticketsd/tests -v
+PYTHONPATH=penhq python3 -m unittest discover -s penhq/tests -v
 (cd hogman-auth-bridge && go vet ./... && go test -race -v ./...)
 ```
 

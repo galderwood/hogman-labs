@@ -1,0 +1,19 @@
+# Example declarative Hogman v0.2.15 config (`hogman apply examples/hogman.toml`)
+# Exposes Pen HQ both as a zero-login web dashboard (`ALPN_WEB`, automatic loopback identity headers)
+# and as an `ALPN_STREAM` peer service (`http_identity = true` over a 0600 UDS).
+version = 1
+
+[pens.lab.shares.penhq-web]
+target = "http://127.0.0.1:8890"
+
+[pens.lab.listeners.penhq]
+target = "/run/penhq/hq-hogman.sock"
+http_identity = true
+direct_only = false
+allow = ["@dev/box", "@deployer/box", "@reviewer/box", "@owner/laptop"]
+
+# Example peer-side connect config (placed in each agent host/container's hogman.toml):
+# HTTP framing and relay policy are auto-detected from SignedHostShares and the host is TOFU-pinned.
+# [pens.lab.connects.penhq]
+# service = "penhq"
+# bind = "/run/egress/penhq.sock" # or "127.0.0.1:18890" on Windows
