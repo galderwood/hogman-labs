@@ -2283,3 +2283,21 @@ class PenHQStore:
                 }
                 for r in rows
             ]
+
+    def get_state_version(self) -> str:
+        """Return a cheap token that changes whenever visible Pen HQ state mutates."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                  COALESCE((SELECT MAX(seq) FROM ticket_events), 0),
+                  COALESCE((SELECT MAX(id) FROM log_entries), 0),
+                  COALESCE((SELECT MAX(id) FROM decisions), 0),
+                  COALESCE((SELECT MAX(id) FROM wake_log), 0),
+                  COALESCE((SELECT MAX(updated_at) FROM tickets), ''),
+                  COALESCE((SELECT MAX(updated_at) FROM projects), ''),
+                  COALESCE((SELECT MAX(updated_at) FROM org_members), '')
+                """
+            ).fetchone()
+            assert row is not None
+            return f"{row[0]}:{row[1]}:{row[2]}:{row[3]}:{row[4]}:{row[5]}:{row[6]}"

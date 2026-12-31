@@ -61,6 +61,7 @@ from penhq.store import (
     clean_handle,
 )
 from penhq.web import (
+    LIVE_JS,
     render_dashboard,
     render_org,
     render_project,
@@ -286,6 +287,11 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
                 "path": "/v1/wakes",
                 "summary": "Recent Hogman PO Box wake audit log.",
                 "query": ["limit"],
+            },
+            {
+                "method": "GET",
+                "path": "/v1/state-version",
+                "summary": "Lightweight state version token for live Web UI auto-refresh.",
             },
             {"method": "GET", "path": "/v1/projects", "summary": "List active projects and open ticket counts."},
             {
@@ -605,7 +611,11 @@ def _make_handler(
                 self._send_error_json(500, "internal_error", "Internal server error")
 
         def _handle_ui_get(self, path: str, qs: dict[str, list[str]], caller: CallerIdentity) -> None:
+            if path == "/ui/live.js":
+                self._send_bytes(200, LIVE_JS, content_type="application/javascript; charset=utf-8")
+                return
             is_human = app.caller_is_human_or_owner(caller)
+            state_ver = app.store.get_state_version()
             if path == "/":
                 html_bytes = render_dashboard(
                     caller=caller,
@@ -614,29 +624,36 @@ def _make_handler(
                     projects=app.store.list_projects(),
                     open_tickets=app.store.list_tickets(include_closed=False),
                     recent_wakes=app.store.list_recent_wakes(limit=20),
+                    state_version=state_ver,
                 )
                 self._send_bytes(200, html_bytes, content_type="text/html; charset=utf-8")
                 return
             if path == "/org":
-                html_bytes = render_org(caller=caller, pen=app.pen, members=app.merged_org_members())
+                html_bytes = render_org(
+                    caller=caller, pen=app.pen, members=app.merged_org_members(), state_version=state_ver
+                )
                 self._send_bytes(200, html_bytes, content_type="text/html; charset=utf-8")
                 return
             if path == "/search":
                 q = (qs.get("q") or [""])[0].strip()
                 results = app.store.search(q) if q else []
-                html_bytes = render_search(caller=caller, pen=app.pen, query=q, results=results)
+                html_bytes = render_search(
+                    caller=caller, pen=app.pen, query=q, results=results, state_version=state_ver
+                )
                 self._send_bytes(200, html_bytes, content_type="text/html; charset=utf-8")
                 return
             if path.startswith("/projects/"):
                 slug = path[len("/projects/") :]
                 brief = app.store.get_project_brief(slug, caller_handle=caller.handle)
-                html_bytes = render_project(caller=caller, pen=app.pen, brief=brief)
+                html_bytes = render_project(caller=caller, pen=app.pen, brief=brief, state_version=state_ver)
                 self._send_bytes(200, html_bytes, content_type="text/html; charset=utf-8")
                 return
             if path.startswith("/tickets/"):
                 ref = path[len("/tickets/") :]
                 ticket = app.store.get_ticket(ref)
-                html_bytes = render_ticket(caller=caller, caller_is_human=is_human, pen=app.pen, ticket=ticket)
+                html_bytes = render_ticket(
+                    caller=caller, caller_is_human=is_human, pen=app.pen, ticket=ticket, state_version=state_ver
+                )
                 self._send_bytes(200, html_bytes, content_type="text/html; charset=utf-8")
                 return
             self._send_error_json(404, "not_found", "Page not found")
@@ -679,6 +696,11 @@ def _make_handler(
             # GET /v1 (and GET /v1/help) — machine-readable API route & schema discovery
             if method == "GET" and segs in (["v1"], ["v1", "help"]):
                 self._send_json(200, _build_api_index(app, caller, is_owner))
+                return
+
+            # GET /v1/state-version
+            if method == "GET" and segs == ["v1", "state-version"]:
+                self._send_json(200, {"version": app.store.get_state_version()})
                 return
 
             # GET /v1/whoami
