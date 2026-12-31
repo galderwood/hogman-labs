@@ -88,7 +88,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     sup = WebhookSupervisor(cfg)
 
     def _on_signal(_sig: int, _frame: Any) -> None:
-        sup.stop()
+        sup.request_stop()
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)

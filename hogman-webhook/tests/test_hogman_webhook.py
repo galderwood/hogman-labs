@@ -696,6 +696,105 @@ sys.exit(2)
             self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
             self.assertEqual(json.loads(r_dry.stdout)["outcome"], "dry_run")
 
+    def test_stderr_flood_no_deadlock_exponential_backoff_and_request_stop(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hgwh-sup-fix-") as tmp:
+            root = Path(tmp)
+            # 1. Child floods >256 KiB to stderr before emitting one event -> must NOT deadlock on stderr pipe
+            flood_bin = root / "mock-stderr-flood"
+            flood_bin.write_text(
+                f"""#!{sys.executable}
+import json, sys, time
+sys.stderr.write("W" * (256 * 1024) + "\\n")
+sys.stderr.flush()
+print(json.dumps({{
+    "type": "member_joined",
+    "pen": "my-pen",
+    "group_id": "d" * 64,
+    "peer_id": {SENDER_OK!r},
+    "handle": "carol",
+    "device_name": "box",
+}}), flush=True)
+time.sleep(30)
+""",
+                encoding="utf-8",
+            )
+            os.chmod(flood_bin, 0o755)
+
+            cfg_flood = _write_private(
+                root / "flood.toml",
+                (
+                    f'state_file = "{root / "flood-state.json"}"\n'
+                    f'hogman_bin = "{flood_bin}"\n'
+                    "[rules.joins]\n"
+                    'pen = "my-pen"\n'
+                    'event = "member_joined"\n'
+                    f'url = "{self.stub.base_url}/flood"\n'
+                    "allow_loopback_http = true\n"
+                    'payload_mode = "event"\n'
+                    "min_interval_secs = 0\n"
+                ),
+                mode=0o600,
+            )
+            sup_flood = WebhookSupervisor(load_config(cfg_flood), backoff_base_s=0.02, backoff_max_s=0.1)
+            runner_t = threading.Thread(target=sup_flood.run_forever, daemon=True)
+            runner_t.start()
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if any(r["path"] == "/flood" for r in self.stub.requests):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(
+                    any(r["path"] == "/flood" for r in self.stub.requests),
+                    "256 KiB stderr output must not deadlock supervisor child",
+                )
+            finally:
+                # Exercise lock-free request_stop() driving run_forever() clean exit
+                sup_flood.request_stop()
+                runner_t.join(timeout=5.0)
+                self.assertFalse(runner_t.is_alive(), "run_forever must exit cleanly on request_stop()")
+
+            # 2. Immediate rc=1 exits MUST grow backoff exponentially (never reset on Popen)
+            fail_bin = root / "mock-fail-fast"
+            fail_bin.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+            os.chmod(fail_bin, 0o755)
+
+            cfg_fail = _write_private(
+                root / "fail.toml",
+                (
+                    f'state_file = "{root / "fail-state.json"}"\n'
+                    f'hogman_bin = "{fail_bin}"\n'
+                    "[rules.joins]\n"
+                    'pen = "my-pen"\n'
+                    'event = "member_joined"\n'
+                    f'url = "{self.stub.base_url}/never"\n'
+                    "allow_loopback_http = true\n"
+                ),
+                mode=0o600,
+            )
+            delays: list[float] = []
+            done_ev = threading.Event()
+
+            def _record_delay(_label: str, delay: float) -> None:
+                delays.append(delay)
+                if len(delays) >= 4:
+                    done_ev.set()
+
+            sup_fail = WebhookSupervisor(
+                load_config(cfg_fail),
+                backoff_base_s=0.02,
+                backoff_max_s=0.10,
+                healthy_uptime_s=30.0,
+                on_restart_backoff=_record_delay,
+            )
+            sup_fail.start()
+            try:
+                self.assertTrue(done_ev.wait(timeout=5.0), f"Expected 4 backoff steps, got {delays}")
+            finally:
+                sup_fail.stop()
+
+            self.assertEqual(delays[:4], [0.02, 0.04, 0.08, 0.10])
+
 
 if __name__ == "__main__":
     unittest.main()

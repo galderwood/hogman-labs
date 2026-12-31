@@ -1116,9 +1116,29 @@ class TestHogmanWakeWatcher(unittest.TestCase):
                 self.assertEqual(r_rl["status"], "hook_rate_limited")
                 self.assertEqual(r_rl["hook_status"], "rate_limited")
 
+                # 5. When PO Box succeeds (delivered > 0) AND explicit wake hook fails (rc=1),
+                #    status remains "sent" while hook_err is preserved in store.list_wakes() for observability.
+                hook_rc_file.write_text("1", encoding="utf-8")
+                r_partial = explicit_disp.dispatch_one(
+                    WakeIntent(
+                        target_handle="reviewer",
+                        reason="verify_requested",
+                        project_slug="core",
+                        ticket_ref="T-13",
+                        summary="Broken webhook auth check",
+                    )
+                )
+                self.assertEqual(r_partial["status"], "sent")
+                self.assertEqual(r_partial["hook_status"], "failed")
+                self.assertEqual(r_partial["error"], "hook_exit_1")
+                latest_wakes = store.list_recent_wakes(limit=5)
+                self.assertEqual(latest_wakes[0]["status"], "sent")
+                self.assertEqual(latest_wakes[0]["error"], "hook_exit_1")
+
                 logged = [json.loads(ln) for ln in hook_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
                 self.assertEqual(
-                    [c["argv"] for c in logged], [["fire", "cloud-bot"], ["fire", "reviewer"], ["fire", "cloud-bot"]]
+                    [c["argv"] for c in logged],
+                    [["fire", "cloud-bot"], ["fire", "reviewer"], ["fire", "cloud-bot"], ["fire", "reviewer"]],
                 )
                 self.assertEqual(logged[0]["ticket"], "T-10")
                 self.assertEqual(logged[2]["urgent"], "true")

@@ -232,16 +232,20 @@ class WebhookSupervisor:
         state_store: RateLimitStateStore | None = None,
         backoff_base_s: float = 1.0,
         backoff_max_s: float = 30.0,
+        healthy_uptime_s: float = 30.0,
         delivery_backoff_base_s: float = 1.0,
         on_result: Callable[[DeliveryResult], None] | None = None,
+        on_restart_backoff: Callable[[str, float], None] | None = None,
     ) -> None:
         self.config = config
         self.hogman_bin = resolve_hogman_bin(config.hogman_bin)
         self.state_store = state_store or RateLimitStateStore(config.state_file)
         self.backoff_base_s = float(backoff_base_s)
         self.backoff_max_s = float(backoff_max_s)
+        self.healthy_uptime_s = float(healthy_uptime_s)
         self.delivery_backoff_base_s = float(delivery_backoff_base_s)
         self.on_result = on_result
+        self.on_restart_backoff = on_restart_backoff
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._procs_lock = threading.Lock()
@@ -316,27 +320,32 @@ class WebhookSupervisor:
         delay = self.backoff_base_s
         while not self._stop.is_set():
             proc: subprocess.Popen[str] | None = None
+            started_mono = time.monotonic()
+            got_event = False
             try:
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                     text=True,
                 )
                 with self._procs_lock:
                     self._procs.add(proc)
-                delay = self.backoff_base_s
                 assert proc.stdout is not None
                 for line in proc.stdout:
                     if self._stop.is_set():
                         break
+                    if line.strip():
+                        got_event = True
                     line_handler(line)
                 rc = proc.wait(timeout=5.0)
+                if got_event or (time.monotonic() - started_mono) >= self.healthy_uptime_s:
+                    delay = self.backoff_base_s
                 if not self._stop.is_set():
-                    logger.warning("stream=%s exited rc=%s; restarting in %.1fs", label, rc, delay)
+                    logger.warning("stream=%s exited rc=%s; restarting in %.2fs", label, rc, delay)
             except Exception as exc:
                 if not self._stop.is_set():
-                    logger.warning("stream=%s error=%s; restarting in %.1fs", label, type(exc).__name__, delay)
+                    logger.warning("stream=%s error=%s; restarting in %.2fs", label, type(exc).__name__, delay)
             finally:
                 if proc is not None:
                     with self._procs_lock:
@@ -350,8 +359,10 @@ class WebhookSupervisor:
                             proc.wait(timeout=2.0)
                     if proc.stdout is not None:
                         proc.stdout.close()
-                    if proc.stderr is not None:
-                        proc.stderr.close()
+            if self._stop.is_set():
+                break
+            if self.on_restart_backoff is not None:
+                self.on_restart_backoff(label, delay)
             if self._stop.wait(delay):
                 break
             delay = min(delay * 2.0, self.backoff_max_s)
@@ -397,6 +408,10 @@ class WebhookSupervisor:
             t.start()
             self._threads.append(t)
 
+    def request_stop(self) -> None:
+        """Async-signal-safe stop request (sets stop event without acquiring locks or joining threads)."""
+        self._stop.set()
+
     def stop(self) -> None:
         self._stop.set()
         with self._procs_lock:
@@ -415,6 +430,6 @@ class WebhookSupervisor:
         self.start()
         try:
             while not self._stop.is_set():
-                time.sleep(0.25)
+                self._stop.wait(0.25)
         finally:
             self.stop()

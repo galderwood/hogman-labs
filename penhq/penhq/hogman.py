@@ -571,7 +571,7 @@ class HogmanWakeDispatcher:
 
         if delivered > 0:
             status = "sent"
-            final_err = None
+            final_err = hook_err if hook_status == "failed" else None
         elif hook_status == "sent":
             status = "hook_sent"
             final_err = None
