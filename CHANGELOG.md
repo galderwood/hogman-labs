@@ -4,6 +4,9 @@ All notable changes to `hogman-labs` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Rewrote root and all project READMEs (`README.md`, `hogman-auth-bridge/`, `penhq/`, `hogman-webhook/`, `hogman-sandbox/`, `hogpool/`, `ticketsd/`) for third-party readers, replaced cramped multi-column tables with scannable project sections, and updated quickstart examples for Hogman `0.2.15` (`hogman share`, `hogman.toml` + `hogman apply`, `hogman connect`).
+
 ### Added
 - `hogman-webhook/`: zero-dependency Python 3.11+ stdlib user-space Hogman event to outbound HTTP(S) webhook adapter (`run`, `fire`, `validate`) supervising `hogman inbox --watch --json --from-start` and `hogman events --json` from a strict `0600` `webhooks.toml` config (HTTPS-only with opt-in literal `127.0.0.1`/`::1` loopback, fail-closed 3xx redirect blocking, constant-time `allow_senders`, direct-lane enforcement, content-blind `fixed` default + metadata-only `event` payloads, file-locked `0600` cooldown/daily-cap state shared across `run` and `fire`, delete-only-after-2xx, and offline unit tests in `hogman-webhook/tests/test_hogman_webhook.py`).
 - `penhq/`: added optional local wake-hook dispatch (`--wake-hook-cmd`, `--wake-hook-handle`, `--wake-hook-timeout-s`) to `HogmanWakeDispatcher` so co-located `penhq` can invoke `hogman-webhook fire {handle}` (`shell=False`, DND-respecting) for sleeping cloud bots or handles without a live pen peer.
