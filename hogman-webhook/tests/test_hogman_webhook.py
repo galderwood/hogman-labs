@@ -807,6 +807,55 @@ time.sleep(30)
         ):
             self.assertEqual(resolve_hogman_bin(), "/usr/local/bin/hogman")
 
+    def test_cli_fire_rule_env_and_fail_closed_validation(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = _write_private(
+                root / "webhooks.toml",
+                (
+                    f'state_file = "{root / "state.json"}"\n'
+                    "[rules.cloud-bot]\n"
+                    'pen = "my-pen"\n'
+                    'event = "member_joined"\n'
+                    f'url = "{self.stub.base_url}/hook"\n'
+                    "allow_loopback_http = true\n"
+                ),
+                mode=0o600,
+            )
+
+            # Neither rule nor --rule-env -> rc 2
+            self.assertEqual(cli_main(["fire", "--config", str(cfg_path), "--dry-run"]), 2)
+            # Both rule and --rule-env -> rc 2
+            self.assertEqual(
+                cli_main(["fire", "cloud-bot", "--rule-env", "PENHQ_WAKE_TARGET", "--config", str(cfg_path), "--dry-run"]),
+                2,
+            )
+            # Invalid env var name -> rc 2
+            self.assertEqual(
+                cli_main(["fire", "--rule-env", "BAD-NAME", "--config", str(cfg_path), "--dry-run"]),
+                2,
+            )
+            # Unset / empty env var -> rc 2
+            with mock.patch.dict(os.environ, {"PENHQ_WAKE_TARGET": ""}, clear=False):
+                self.assertEqual(
+                    cli_main(["fire", "--rule-env", "PENHQ_WAKE_TARGET", "--config", str(cfg_path), "--dry-run"]),
+                    2,
+                )
+            # Valid env var -> rc 0 (dry-run)
+            with mock.patch.dict(os.environ, {"PENHQ_WAKE_TARGET": "cloud-bot"}, clear=False):
+                self.assertEqual(
+                    cli_main(["fire", "--rule-env", "PENHQ_WAKE_TARGET", "--config", str(cfg_path), "--dry-run"]),
+                    0,
+                )
+            # Unknown rule in env var -> rc 2
+            with mock.patch.dict(os.environ, {"PENHQ_WAKE_TARGET": "missing-bot"}, clear=False):
+                self.assertEqual(
+                    cli_main(["fire", "--rule-env", "PENHQ_WAKE_TARGET", "--config", str(cfg_path), "--dry-run"]),
+                    2,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

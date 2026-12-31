@@ -37,11 +37,11 @@ PYTHONPATH=penhq python3 -m penhq.server \
   --pen my-pen \
   --data-dir /var/lib/penhq \
   --hogman-socket /run/penhq/hogman.sock \
-  --wake-hook-cmd "/path/to/hogman-webhook/hogman-webhook fire {handle} --config /etc/hogman-webhook/webhooks.toml" \
+  --wake-hook-cmd "/path/to/hogman-webhook/hogman-webhook fire --rule-env PENHQ_WAKE_TARGET --config /etc/hogman-webhook/webhooks.toml" \
   --wake-hook-handle cloud-bot
 ```
 
-Both `hogman-webhook run` and `hogman-webhook fire` share the same locked `0600` rate-limit state file, so direct triggers from `penhq` and remote Hogman inbox triggers share one cooldown and daily budget.
+`penhq` always sets `PENHQ_WAKE_TARGET` to the target handle in the hook environment, so `--rule-env PENHQ_WAKE_TARGET` routes any number of `--wake-hook-handle` targets without `{handle}` placeholders (which avoids quoting/brace issues inside `hogman.toml` `[services.*]` manifests). Both `hogman-webhook run` and `hogman-webhook fire` share the same locked `0600` rate-limit state file, so direct triggers from `penhq` and remote Hogman inbox triggers share one cooldown and daily budget.
 
 ## Configuration (`webhooks.toml`)
 

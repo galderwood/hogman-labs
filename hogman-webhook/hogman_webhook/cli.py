@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import re
 import signal
 import sys
 from typing import Any
@@ -14,6 +16,8 @@ from hogman_webhook.config import ConfigError, load_config
 from hogman_webhook.delivery import deliver_webhook
 from hogman_webhook.state import RateLimitStateStore
 from hogman_webhook.supervisor import WebhookSupervisor
+
+_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
@@ -36,15 +40,40 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_fire_rule(args: argparse.Namespace) -> str | None:
+    has_pos = bool(args.rule)
+    has_env = args.rule_env is not None
+    if has_pos == has_env:
+        print(
+            "hogman-webhook: fire requires exactly one of <rule> or --rule-env <ENV_VAR>",
+            file=sys.stderr,
+        )
+        return None
+    if has_env:
+        env_name = str(args.rule_env).strip()
+        if not _ENV_VAR_RE.match(env_name):
+            print(f"hogman-webhook: invalid --rule-env name {args.rule_env!r}", file=sys.stderr)
+            return None
+        val = os.environ.get(env_name, "").strip()
+        if not val:
+            print(f"hogman-webhook: env var {env_name!r} is unset or empty", file=sys.stderr)
+            return None
+        return val
+    return str(args.rule)
+
+
 def _cmd_fire(args: argparse.Namespace) -> int:
+    rule_name = _resolve_fire_rule(args)
+    if rule_name is None:
+        return 2
     cfg = load_config(
         args.config,
         state_file_override=args.state_file,
         hogman_bin_override=args.hogman_bin,
     )
-    rule = cfg.rules.get(args.rule)
+    rule = cfg.rules.get(rule_name)
     if rule is None:
-        print(f"hogman-webhook: unknown rule {args.rule!r}", file=sys.stderr)
+        print(f"hogman-webhook: unknown rule {rule_name!r}", file=sys.stderr)
         return 2
 
     store = RateLimitStateStore(cfg.state_file)
@@ -113,7 +142,17 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=help_text)
         if name == "fire":
-            p.add_argument("rule", help="Rule name from [rules.<name>] in webhooks.toml.")
+            p.add_argument(
+                "rule",
+                nargs="?",
+                default=None,
+                help="Rule name from [rules.<name>] in webhooks.toml (mutually exclusive with --rule-env).",
+            )
+            p.add_argument(
+                "--rule-env",
+                default=None,
+                help="Read the rule name from an environment variable (e.g. PENHQ_WAKE_TARGET).",
+            )
             p.add_argument("--dry-run", action="store_true", help="Validate auth & rate limits without sending HTTP.")
             p.add_argument("--json", action="store_true", help="Emit JSON result.")
         if name == "validate":
