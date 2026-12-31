@@ -8,6 +8,13 @@ All state lives in a single SQLite database on one host in your pen. Peers conne
 
 Built with Python 3.11+ (standard library + SQLite, no extra packages) for Hogman 0.2.15+.
 
+## Hogman Features Used
+
+- **Stream listeners (`ALPN_STREAM`) with `http_identity = true`:** Exposes `ticketsd` over a `0600` Unix domain socket via `hogman.toml` and `hogman apply` with an explicit peer `allow` list.
+- **Verified `X-Hogman-*` stream identity headers:** Authenticates every remote request from `X-Hogman-Peer-Id`, `X-Hogman-Group-Id`, `X-Hogman-Service`, and `X-Hogman-Scope` — zero passwords or static API keys required.
+- **Client stream forwarding (`hogman connect`):** Gives remote agents and humans a local loopback port or Unix socket straight to `ticketsd` with automatic TOFU host pinning.
+- **Read-only identity lookup (`hogman status --json`):** Supplies the pen's `group_id` and each peer's 64-hex `peer_id` for bootstrapping `policy.json`.
+
 ## Features
 
 - **Role-based access control:** Assign each pen peer a role (`worker`, `checker`, or `human`) in a simple `policy.json` file.

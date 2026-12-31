@@ -10,6 +10,12 @@ Use `hogman-webhook` when you want something outside your pen — or something t
 
 Built with Python 3.11+ (standard library only) for Hogman 0.2.15+.
 
+## Hogman Features Used
+
+- **PO Box live inbox watch (`hogman inbox --watch --json --from-start` + `hogman inbox delete`):** Streams direct messages and `--app` wake envelopes from Hogman's daemon, verifies `sender_peer_id` against `allow_senders`, and deletes messages only after HTTP `2xx` delivery.
+- **Live daemon metadata events (`hogman events --json`):** Reacts to pen membership joins, revocations, directory updates, share changes, shouts, and dial-state changes without enabling `api.sock`.
+- **Managed addon services (`[services.hogman-webhook]`):** Runs as a persistent user background service via `hogman.toml` and `hogman apply`.
+
 ## Quickstart
 
 ```sh

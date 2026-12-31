@@ -2,6 +2,14 @@
 
 A hardened, minimal RFC 1928 SOCKS5 TCP `CONNECT` exit proxy built with Go 1.24+ standard library only (zero external dependencies) for sharing an internet or VPN exit node over a [Hogman](https://hogman.network) `ALPN_STREAM` listener.
 
+## Hogman Features Used
+
+- **Declarative `hogman.toml` + `hogman apply`:** Configures the exit daemon, listener allowlist, and client bind in one file.
+- **Managed addon services (`[services.vpn-exit]`):** Runs `hogman-exit` under Hogman's OS-native `launchd` / `systemd` supervisor with zero `sudo`.
+- **Raw stream listeners (`ALPN_STREAM`) over `0600` Unix sockets:** Exposes the SOCKS5 proxy over an owner-only Unix socket with zero local TCP port and explicit per-device `allow` lists (`allow = ["@alice/laptop"]`).
+- **Direct-only P2P transport (`direct_only = true`):** Keeps exit-node traffic strictly peer-to-peer without bouncing browsing bytes through the relay.
+- **Client stream connects (`[pens.<pen>.connects.*]`):** Binds a local `127.0.0.1:1080` SOCKS5 endpoint on allowed client devices with automatic TOFU host pinning.
+
 ## Why `hogman-exit` Exists
 
 Off-the-shelf SOCKS5 servers like `microsocks` perform zero destination filtering, zero interface pinning, and resolve hostnames through the host's ISP DNS: any pen member allowed to reach the proxy can pivot to `127.0.0.1:<port>` or the host's own LAN IP (bypassing local-only services), hit cloud instance metadata (`169.254.169.254`), scan the host's LAN, or leak traffic/DNS via `en0` if a VPN tunnel drops.

@@ -5,6 +5,7 @@ All notable changes to `hogman-labs` are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- Added a `Hogman Features Used` section to all 8 project READMEs (`penhq`, `hogman-auth-bridge`, `hogman-exit`, `hogman-sandbox`, `hogman-ssh`, `hogman-webhook`, `hogpool`, `ticketsd`) highlighting the exact Hogman primitives each tool builds on.
 - `README.md`: compacted the `Projects` directory into a one-line-per-project alphabetical bullet list (name link + short description) so it stays readable at scale.
 - `penhq/`: restricted `ticket_stale` reminders to untouched `in_review` tickets (so unclaimed `open` backlog/deferred tickets stay in the assignee's sticky inbox without firing timer wakes, while expired `claimed` leases continue to fire `lease_expired`), and switched stale age calculation to DST-safe UTC (`calendar.timegm`).
 - `penhq/`: `work`, `bug`, and `review` tickets now require an `assignee` at creation (preventing orphaned backlog tickets), added `POST /v1/tickets/{ref}/assign` + `penhq ticket assign` (enforcing `owner != checker` and waking the assignee), and fixed Web UI ref wrapping (`nowrap`) and `@unassigned` formatting.

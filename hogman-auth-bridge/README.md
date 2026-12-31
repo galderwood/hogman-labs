@@ -6,6 +6,13 @@ Run `hogman-auth-bridge` in front of a local web app on your server, share the b
 
 Built with Go 1.24+ (standard library only).
 
+## Hogman Features Used
+
+- **HTTPS web shares (`ALPN_WEB`, `hogman share` / `hogman.toml`):** Exposes your local web app behind a private `https://<share>--<pen>.p.hogpen.network/` URL with automatic TLS and zero open firewall ports.
+- **Verified `X-Hogman-*` identity headers:** Reads Hogman's stripped, verified `X-Hogman-Peer-Id` and `X-Hogman-Share` headers on every request to authenticate pen members without passwords.
+- **Local Developer API (`api.sock` / `developer_api.json`):** Queries `GET /v1/pens/{pen}/members` to map peers to immutable `member_id`s and handles, and subscribes to `GET /v1/events?pen=<pen>` so kicked or revoked members lose app sessions immediately.
+- **Managed addon services (`[services.*]` in `hogman.toml`):** Can be supervised directly alongside `hogman daemon` via `hogman apply` and `hogman service`.
+
 ## Supported Apps & Modes
 
 - **OpenID Connect (OIDC) provider (`/_hogman-oidc/*`):** Works with any app that supports OIDC login, including Jellyfin (via `K0lin/jellyfin-plugin-sso` v5.1+), Immich, Forgejo, Grafana, Paperless-ngx, Open WebUI, BookStack, Mealie, and Matrix/Cinny.
