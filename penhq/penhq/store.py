@@ -12,6 +12,7 @@ Enforces hard coordination invariants inside ACID transactions:
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import os
@@ -1779,7 +1780,11 @@ class PenHQStore:
         return ticket, wakes
 
     def sweep_stale_tickets(self, *, now_ts: float | None = None) -> list[WakeIntent]:
-        """Reclaim expired leases and send a single reminder wake for untouched stale tickets."""
+        """Reclaim expired leases and send a single reminder wake for stale in_review tickets.
+
+        Unclaimed `open` backlog tickets stay in the assignee's sticky inbox without firing
+        periodic `ticket_stale` wakes.
+        """
         ts = now_ts if now_ts is not None else time.time()
         now_iso = utc_iso(ts)
         wakes: list[WakeIntent] = []
@@ -1826,22 +1831,24 @@ class PenHQStore:
                         )
                     )
 
-            # 2. Nudge open/in_review tickets untouched beyond stale_after_s (once per stale window).
-            open_rows = self._conn.execute(
+            # 2. Nudge in_review tickets untouched beyond stale_after_s (once per stale window).
+            # Unclaimed `open` backlog/deferred tickets are intentionally excluded so they do not
+            # repeatedly wake assignees on a timer.
+            review_rows = self._conn.execute(
                 """
                 SELECT * FROM tickets
-                WHERE status IN ('open', 'in_review') AND stale_nudged_at IS NULL
+                WHERE status = 'in_review' AND stale_nudged_at IS NULL
                 """
             ).fetchall()
-            for row in open_rows:
+            for row in review_rows:
                 tid = int(row["id"])
                 dep_ids = [int(x) for x in json.loads(row["depends_on_json"])]
                 if self._unmet_dependencies_locked(dep_ids):
                     continue
-                updated_ts = time.mktime(time.strptime(row["updated_at"], "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+                updated_ts = calendar.timegm(time.strptime(row["updated_at"], "%Y-%m-%dT%H:%M:%SZ"))
                 if ts - updated_ts < int(row["stale_after_s"]):
                     continue
-                target = str(row["checker"]) if row["status"] == "in_review" else (row["assignee"] or "")
+                target = str(row["checker"] or "")
                 if not target:
                     continue
                 self._conn.execute("UPDATE tickets SET stale_nudged_at = ? WHERE id = ?", (ts, tid))
@@ -1850,7 +1857,7 @@ class PenHQStore:
                     actor="system",
                     actor_peer_id="system",
                     event_type="stale_reminder",
-                    body_md=f"Reminder sent to @{target} after {row['stale_after_s']}s untouched.",
+                    body_md=f"Review reminder sent to @{target} after {row['stale_after_s']}s untouched.",
                     now_iso=now_iso,
                 )
                 wakes.append(
@@ -1860,7 +1867,7 @@ class PenHQStore:
                         project_slug=str(row["project_slug"]),
                         ticket_ref=f"T-{tid}",
                         ticket_id=tid,
-                        summary=f"Stale reminder for T-{tid}: {row['title']}",
+                        summary=f"Stale review reminder for T-{tid}: {row['title']}",
                     )
                 )
 
