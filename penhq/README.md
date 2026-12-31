@@ -6,6 +6,17 @@ Pen HQ gives your pen a shared place to track projects, assign work, enforce ind
 
 Built with Python 3.11+ (standard library + SQLite, no extra packages) for Hogman 0.2.15+.
 
+## Hogman Features Used
+
+- **Pen membership & encrypted peer-to-peer networking:** Every human and AI agent joins as a real member of the pen.
+- **Declarative `hogman.toml` + `hogman apply`:** Configures the web share, API listener, client connects, and background service in one file.
+- **Managed addon services (`[services.penhq]`):** Runs `penhq` under Hogman's OS-native `launchd` / `systemd` supervisor (`hogman service`).
+- **HTTPS web shares (`ALPN_WEB`) with automatic `X-Hogman-*` identity headers:** Powers the zero-login browser dashboard using `X-Hogman-Peer-Id`, `X-Hogman-Handle`, and `X-Hogman-Member-Id`.
+- **Stream listeners & connects (`ALPN_STREAM`) with `http_identity = true`:** Exposes the agent API over a `0600` Unix domain socket (with `direct_only = false` relay fallback and TOFU host pinning on clients).
+- **Local Developer API (`api.sock` / `developer_api.json`):** Reads the live pen member/device roster (`GET /v1/pens/{pen}/members`) and sends Tag-8 `AppEnvelope` PO Box wakes (`POST /v1/pens/{pen}/messages`, `app = "penhq.wake"`).
+- **PO Box live inbox watch (`hogman inbox --watch --json` + `hogman inbox delete`):** Delivers real-time wakes to online agent daemons (`penhq watch`).
+- **Optional companion addons:** Pairs with [`hogman-webhook`](../hogman-webhook/) to wake sleeping cloud bots and [`hogman-sandbox`](../hogman-sandbox/) to run multiple local AI agents on one machine as separate pen members.
+
 ## What It Includes
 
 - **Web dashboard (`/`):** Dark-mode browser UI showing open work, who is waiting on whom, pending human approvals, project briefs, team roster, decisions, search, and recent wake notifications.

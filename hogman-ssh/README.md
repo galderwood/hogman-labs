@@ -4,6 +4,15 @@ Keyless, single-user SSH over [Hogman](https://hogman.network) — zero client S
 
 `hogman-ssh` runs on the host as your normal OS user behind a `0600` Unix domain socket authenticated by Hogman's HMAC-signed `peer_identity_key` preamble. On client machines, it gives you both zero-setup direct access (`hogman-ssh home-server`) and optional OpenSSH integration (`hogman-ssh setup` for stock `ssh`, `scp`, `rsync`, `git`, and VS Code / Cursor Remote-SSH).
 
+## Hogman Features Used
+
+- **Declarative `hogman.toml` + `hogman apply`:** Configures the host SSH daemon and Unix-socket listener declaratively in one manifest (using portable `{home}` paths).
+- **Managed addon services (`[services.ssh]`):** Supervises `hogman-ssh serve` as an unprivileged user service via `launchd` / `systemd`.
+- **Raw Unix-socket stream listeners (`ALPN_STREAM`) with `peer_identity_key`:** Writes an HMAC-SHA256-signed `HGPI\x01` preamble (carrying verified `group_id`, `pen`, `service`, `peer_id`, `member_id`, `handle`, and `device`) before splicing bytes, enabling user-level `@alice` allowlists so newly enrolled devices work immediately with zero host edits.
+- **Live revocation & kick teardown:** Kicking a member or revoking a device in Hogman closes active `ALPN_STREAM` connections immediately, triggering `hogman-ssh` to terminate the live shell and its background jobs.
+- **Stdio stream tunneling (`hogman connect --stdio`):** Bridges OpenSSH `ProxyCommand` directly onto Hogman's encrypted QUIC stream (with optional `direct_only = false` relay fallback and TOFU host pinning).
+- **Read-only status lookup (`hogman status --json`):** Resolves active pens locally with zero network calls for zero-setup direct mode (`hogman-ssh home-server`).
+
 ## Host Setup (macOS & Linux)
 
 1. Build and install `hogman-ssh`:

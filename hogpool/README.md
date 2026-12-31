@@ -6,6 +6,12 @@ Point your editor, agent, or `curl` at `http://127.0.0.1:18080`, and `hogpool` r
 
 Built with Python 3.11+ (standard library only) for Hogman 0.2.15+.
 
+## Hogman Features Used
+
+- **Stream listeners (`ALPN_STREAM`) with `http_identity = true`:** Exposes each GPU worker over a private `0600` Unix domain socket with explicit router `allow` lists in `hogman.toml`.
+- **Local Developer API (`api.sock` / `developer_api.json`):** Discovers active GPU hosts dynamically via `GET /v1/pens/{pen}/members` and `GET /v1/pens/{pen}/shares`, and subscribes to `GET /v1/events?pen=<pen>` so workers are added or removed live on join/revocation.
+- **Local peer dialer (`dial.sock`):** Opens multiplexed peer-to-peer HTTP streams directly to each GPU worker for health probing and SSE token streaming, constrained by `allowed_dial_services` and `allow_dial_relay` policy in `developer_api.json`.
+
 ## What It Does
 
 1. **Discovers workers automatically:** Watches your Hogman pen for hosts exposing the configured service (for example `ollama`) and updates the pool live when machines join, leave, or are revoked.

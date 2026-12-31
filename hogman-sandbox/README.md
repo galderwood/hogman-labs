@@ -4,6 +4,14 @@ Run multiple AI agents as separate, isolated [Hogman](https://hogman.network) pe
 
 Each agent gets its own private folder (`~/.hg-sb/<name>/`) containing its own Hogman keys and state (`st/`), home directory (`h/`), temp directory (`t/`), and socket directory (`run/`), plus access to one workspace directory you assign. Each agent joins pens like any normal device using `hogman open`, `hogman knock`, and `hogman approve --client-only`.
 
+## Hogman Features Used
+
+- **Isolated `HOGMAN_STATE_DIR` + `HOGMAN_NO_SERVICE=1`:** Runs multiple independent Hogman member identities side-by-side on one workstation without colliding with the host user's `~/.hogman` or OS service manager.
+- **PO Box door enrollment (`hogman open`, `hogman knock`, `hogman approve --client-only`):** Enrolls each sandboxed agent as its own cryptographic pen member with SAS verification and client-only privileges.
+- **Foreground `hogman daemon`:** Keeps each agent's QUIC P2P endpoint and PO Box synced cleanly inside its own OS sandbox.
+- **Unix-socket stream connects (`[pens.<pen>.connects.*]`):** Binds pen services (such as `penhq`) to Unix sockets inside the agent's isolated `run/` directory while blocking host `127.0.0.1` loopback probing.
+- **CLI inspection & live wakes (`hogman status --json`, `hogman inbox --watch --json`):** Lets sandboxed agents check pen state and receive real-time PO Box wake messages without host privileges.
+
 ## Quickstart
 
 ```sh
