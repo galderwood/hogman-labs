@@ -19,7 +19,7 @@ from hogman_webhook.cli import main as cli_main
 from hogman_webhook.config import ConfigError, load_config, validate_webhook_url
 from hogman_webhook.delivery import build_payload_bytes, deliver_webhook
 from hogman_webhook.state import RateLimitStateStore
-from hogman_webhook.supervisor import WebhookSupervisor, match_daemon_event, match_pobox_envelope
+from hogman_webhook.supervisor import WebhookSupervisor, match_daemon_event, match_pobox_envelope, resolve_hogman_bin
 
 SENDER_OK = "a" * 64
 SENDER_BAD = "b" * 64
@@ -794,6 +794,18 @@ time.sleep(30)
                 sup_fail.stop()
 
             self.assertEqual(delays[:4], [0.02, 0.04, 0.08, 0.10])
+
+    def test_resolve_hogman_bin_honors_explicit_and_hogman_bin_env(self) -> None:
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"HOGMAN_BIN": "/opt/hogman/bin/hogman"}, clear=False):
+            self.assertEqual(resolve_hogman_bin("/custom/hogman"), "/custom/hogman")
+            self.assertEqual(resolve_hogman_bin(), "/opt/hogman/bin/hogman")
+        with (
+            mock.patch.dict(os.environ, {"HOGMAN_BIN": "   "}, clear=False),
+            mock.patch("shutil.which", return_value="/usr/local/bin/hogman"),
+        ):
+            self.assertEqual(resolve_hogman_bin(), "/usr/local/bin/hogman")
 
 
 if __name__ == "__main__":

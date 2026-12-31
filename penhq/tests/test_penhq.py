@@ -1147,6 +1147,31 @@ class TestHogmanWakeWatcher(unittest.TestCase):
                 mock_api.shutdown()
                 mock_api.server_close()
 
+    def test_resolve_hogman_bin_honors_hogman_bin_env_precedence(self) -> None:
+        import os
+        from unittest import mock
+
+        from penhq.hogman import resolve_hogman_bin
+
+        with mock.patch.dict(
+            os.environ,
+            {"PENHQ_HOGMAN_BIN": "/custom/penhq-hogman", "HOGMAN_BIN": "/opt/hogman/bin/hogman"},
+            clear=False,
+        ):
+            self.assertEqual(resolve_hogman_bin("/explicit/hogman"), "/explicit/hogman")
+            self.assertEqual(resolve_hogman_bin(), "/custom/penhq-hogman")
+        with mock.patch.dict(
+            os.environ,
+            {"PENHQ_HOGMAN_BIN": "", "HOGMAN_BIN": "/opt/hogman/bin/hogman"},
+            clear=False,
+        ):
+            self.assertEqual(resolve_hogman_bin(), "/opt/hogman/bin/hogman")
+        with (
+            mock.patch.dict(os.environ, {"PENHQ_HOGMAN_BIN": "", "HOGMAN_BIN": ""}, clear=False),
+            mock.patch("shutil.which", return_value="/usr/local/bin/hogman"),
+        ):
+            self.assertEqual(resolve_hogman_bin(), "/usr/local/bin/hogman")
+
 
 if __name__ == "__main__":
     unittest.main()

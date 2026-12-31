@@ -67,6 +67,7 @@ def resolve_hogman_bin(explicit: str | None = None) -> str:
     for candidate in (
         (explicit or "").strip(),
         os.environ.get("PENHQ_HOGMAN_BIN", "").strip(),
+        os.environ.get("HOGMAN_BIN", "").strip(),
         shutil.which("hogman") or "",
     ):
         if candidate:

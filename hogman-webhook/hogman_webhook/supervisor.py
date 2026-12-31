@@ -6,6 +6,7 @@ import base64
 import hmac
 import json
 import logging
+import os
 import shutil
 import subprocess
 import threading
@@ -33,6 +34,7 @@ MAX_ENVELOPE_PARSE_BYTES = 65_536
 def resolve_hogman_bin(explicit: str | None = None) -> str:
     for candidate in (
         (explicit or "").strip(),
+        os.environ.get("HOGMAN_BIN", "").strip(),
         shutil.which("hogman") or "",
     ):
         if candidate:
