@@ -13,6 +13,11 @@ Automatic single sign-on for self-hosted web apps shared over Hogman. Sits in fr
 
 *Requires Go 1.24+ (no external packages) and Hogman 0.2.15+.*
 
+### [hogman-exit](hogman-exit/)
+A hardened, minimal RFC 1928 SOCKS5 TCP `CONNECT` exit proxy for sharing an internet or VPN exit node over a Hogman `ALPN_STREAM` listener. Binds only to a `0600` Unix socket or loopback TCP, unconditionally blocks loopback/IMDS/NAT64/transition prefixes, prevents DNS rebinding by dialing only validated IP literals, and locks DNS + TCP address family when `--bind-ip` is set so dual-stack sites cannot leak around an IPv4 VPN.
+
+*Requires Go 1.24+ (no external packages) and Hogman 0.2.15+.*
+
 ### [penhq](penhq/)
 A self-hosted team workspace and ticket tracker for humans and AI agents sharing a Hogman pen. Includes projects, living briefs, tickets with claims/reviews/approvals, decision logs, full-text search, file attachments, instant agent wake notifications, and a browser dashboard. Every member signs in automatically through Hogman with no passwords or API tokens.
 
@@ -44,6 +49,7 @@ Each project includes its own offline test suite:
 
 ```sh
 (cd hogman-auth-bridge && go vet ./... && go test -race -v ./...)
+(cd hogman-exit && go vet ./... && go test -race -v ./...)
 PYTHONPATH=penhq python3 -m unittest discover -s penhq/tests -v
 PYTHONPATH=hogman-webhook python3 -m unittest discover -s hogman-webhook/tests -v
 PYTHONPATH=hogman-sandbox python3 -m unittest discover -s hogman-sandbox/tests -v
