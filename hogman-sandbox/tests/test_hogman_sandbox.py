@@ -133,6 +133,22 @@ class TestHogmanSandboxUnit(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0, f"Should reject dangerous workspace {bad_ws!r}")
                 self.assertIn("refusing workspace", res.stderr)
 
+            # Refuse sensitive host dotdirs (~/.hogman-ssh, ~/.hogman, ~/.ssh) as workspace
+            fake_home = root / "fake-home"
+            fake_home.mkdir(mode=0o700)
+            for dotdir in (".hogman", ".hogman-ssh", ".ssh"):
+                sens = fake_home / dotdir
+                sens.mkdir(mode=0o700)
+                res = subprocess.run(
+                    [str(SCRIPT), "init", "badsens", "--base", str(base), "--workspace", str(sens)],
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ, HOME=str(fake_home)),
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"Should reject sensitive host dir {dotdir!r}")
+                self.assertIn("refusing sensitive host directory", res.stderr)
+
             # Refuse symlink base directory during init
             sym_base = root / "sym-base"
             os.symlink(base, sym_base)
@@ -334,6 +350,19 @@ class TestHogmanSandboxMacOSLive(unittest.TestCase):
             )
             self.assertEqual(pos_uds.returncode, 0, pos_uds.stderr)
 
+            # Simulate host hogman-ssh addon socket & 0600 peer_identity.key outside sandbox
+            ssh_addon_run = root / "hgssh-run"
+            ssh_addon_run.mkdir(mode=0o700)
+            ssh_addon_sock = ssh_addon_run / "hogman-ssh.sock"
+            ssh_addon_key = ssh_addon_run / "peer_identity.key"
+            ssh_addon_key.write_bytes(b"k" * 32)
+            os.chmod(ssh_addon_key, 0o600)
+            ssh_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ssh_srv.bind(str(ssh_addon_sock))
+            os.chmod(ssh_addon_sock, 0o600)
+            ssh_srv.listen(1)
+            sockets_to_close.append(ssh_srv)
+
             # Pre-create symlink inside workspace pointing to host home
             sym = ws_a / "escape_link"
             os.symlink(real_home, sym)
@@ -343,6 +372,11 @@ class TestHogmanSandboxMacOSLive(unittest.TestCase):
                 ("list host $HOME", ["/bin/ls", real_home]),
                 ("symlink escape in workspace -> host $HOME", ["/bin/ls", str(sym)]),
                 ("read sibling Agent B secret", ["/bin/cat", str(b_st / "secret.txt")]),
+                (
+                    "connect host hogman-ssh Unix socket",
+                    [py_bin, "-c", f"import socket; s=socket.socket(socket.AF_UNIX); s.connect({str(ssh_addon_sock)!r})"],
+                ),
+                ("read host hogman-ssh peer_identity.key", ["/bin/cat", str(ssh_addon_key)]),
                 ("list SANDBOX_BASE", ["/bin/ls", str(base)]),
                 ("list own AGENT_ROOT metadata dir", ["/bin/ls", str(base / "a")]),
                 ("read own AGENT_ROOT/.workspace", ["/bin/cat", str(base / "a" / ".workspace")]),
