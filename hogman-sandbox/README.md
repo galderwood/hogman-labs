@@ -13,7 +13,7 @@ Each agent gets its own private folder (`~/.hg-sb/<name>/`) containing its own H
 # 2. On your host, open a pen door
 hogman open --pen lab
 
-# 3. Inside the sandbox, knock as a new pen member (keys stay inside the sandbox)
+# 3. Inside the sandbox, knock as a new pen member
 ./hogman-sandbox run reviewer -- hogman knock <door-key> --handle reviewer --device reviewer-sb
 
 # 4. On your host, approve it as a client-only member
