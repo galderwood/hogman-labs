@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -556,6 +557,8 @@ func (s *SSHServer) handleSessionChannel(ctx context.Context, id PeerIdentity, r
 	var ptyRows uint32 = 24
 	var ptmx *os.File
 	var ptmxMu sync.Mutex
+	var sessWG sync.WaitGroup
+	defer sessWG.Wait()
 	started := false
 
 	for req := range reqs {
@@ -645,7 +648,9 @@ func (s *SSHServer) handleSessionChannel(ctx context.Context, id PeerIdentity, r
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
+			sessWG.Add(1)
 			go func() {
+				defer sessWG.Done()
 				defer ch.Close()
 				s.runShellOrExec(ctx, id, reqUser, ch, "shell", "", usePTY, ptyCols, ptyRows, env, &ptmxMu, &ptmx)
 			}()
@@ -670,7 +675,9 @@ func (s *SSHServer) handleSessionChannel(ctx context.Context, id PeerIdentity, r
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
+			sessWG.Add(1)
 			go func(cmdStr string) {
+				defer sessWG.Done()
 				defer ch.Close()
 				s.runShellOrExec(ctx, id, reqUser, ch, "exec", cmdStr, usePTY, ptyCols, ptyRows, env, &ptmxMu, &ptmx)
 			}(p.Command)
@@ -695,7 +702,9 @@ func (s *SSHServer) handleSessionChannel(ctx context.Context, id PeerIdentity, r
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
+			sessWG.Add(1)
 			go func() {
+				defer sessWG.Done()
 				defer ch.Close()
 				s.runSFTP(ctx, id, reqUser, ch)
 			}()
@@ -789,10 +798,9 @@ func (s *SSHServer) runShellOrExec(
 		}()
 
 		childPID := cmd.Process.Pid
-		var outWG sync.WaitGroup
-		outWG.Add(1)
+		outDone := make(chan struct{})
 		go func() {
-			defer outWG.Done()
+			defer close(outDone)
 			_, _ = io.Copy(ch, ptmx)
 		}()
 		go func() {
@@ -800,13 +808,16 @@ func (s *SSHServer) runShellOrExec(
 		}()
 
 		// Kill entire session (sid == childPID) BEFORE reaping cmd.Wait() if transport drops.
+		var killed atomic.Bool
 		doneWait := make(chan struct{})
 		killDone := make(chan struct{})
 		go func() {
 			defer close(killDone)
 			select {
 			case <-ctx.Done():
-				killSessionProcesses(childPID, true, ptmx, s.opts.KillGrace)
+				if killed.CompareAndSwap(false, true) {
+					killSessionProcesses(childPID, true, ptmx, s.opts.KillGrace)
+				}
 				_ = ptmx.Close()
 			case <-doneWait:
 			}
@@ -815,7 +826,20 @@ func (s *SSHServer) runShellOrExec(
 		waitErr := cmd.Wait()
 		close(doneWait)
 		<-killDone
-		outWG.Wait()
+		// Guarantee session kill if transport canceled right as cmd.Wait() returned.
+		if ctx.Err() != nil && killed.CompareAndSwap(false, true) {
+			killSessionProcesses(childPID, true, ptmx, s.opts.KillGrace)
+		}
+		// On clean exit, allow trailing PTY output up to 100ms to drain; on cancel, close immediately.
+		if ctx.Err() == nil {
+			select {
+			case <-outDone:
+			case <-ctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		_ = ptmx.Close()
+		<-outDone
 
 		exitCode = extractExitCode(waitErr)
 		sendExitStatus(ch, exitCode)

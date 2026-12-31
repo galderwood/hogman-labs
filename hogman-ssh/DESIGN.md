@@ -1,6 +1,6 @@
-# Design Doc: Keyless SSH via `hogman-ssh` (v2 — Red-Teamed)
+# Design Doc: Keyless SSH via `hogman-ssh`
 
-**Status:** Red-teamed against live `galderwood/hogman`, `galderwood/hogman-labs`, and `golang.org/x/crypto@v0.47.0/ssh`; unanimously reviewed and signed off by security reviewers  and core maintainers ; ready for the operator's go + `D-130`.  
+**Status:** Implemented (matches `galderwood/hogman-labs/hogman-ssh` and Hogman `peer_identity_key` UDS preamble).  
 **Target repos:**
 - **Core (`galderwood/hogman`):** One generic declarative `hogman.toml` option (`peer_identity_key`) for raw Unix-socket addons, plus two tiny generic fixes to `hogman connect --stdio` — **zero SSH code, zero SSH CLI commands, zero `~/.ssh/config` logic, zero interactive `[y/N]` prompts.**
 - **Addon (`galderwood/hogman-labs/hogman-ssh`):** Standalone Go binary owning 100% of client and server SSH functionality (`hogman-ssh <host>`, `hogman-ssh setup`, `hogman-ssh proxy`, `hogman-ssh init-host`, `hogman-ssh serve`).
@@ -82,7 +82,7 @@ direct_only = false   # optional: allow relay fallback for laptops on cellular/h
 In core `hogman`, `listeners.<name>.allow` resolves entries into static `Ed25519PublicKey`s in `streams.json` (and rejects bare `@alice`). While `http_identity = true` keeps `allow = "all"` forbidden in `validate_stream_service_spec`, `peer_identity_key` explicitly permits `allow = "all"` (with zero interactive `[y/N]` prompts) under these exact invariants in `validate_stream_service_spec`:
 1. `peer_identity_key` is valid **only** when `target` is a Unix socket whose parent dir is `0700` and owned by the current UID, `proto == tcp`, and `http_identity == false` (`peer_identity_key` is rejected on TCP/UDP loopback targets and alongside `http_identity = true`; normal TCP/UDP game listeners keep existing `allow = "all"` behavior unchanged).
 2. Core **refuses the stream at dial time** if `peer_identity_key` is missing, a symlink, not owned by the current UID, not `0600`, or not exactly 32 bytes — a missing key can never fall back to forwarding without a preamble.
-3. **Explicit core docs & `D-130` contract:** `peer_identity_key` + `allow = "all"` means **the backend is the access control and MUST verify the HMAC and its own allowlist** (pointing it at a backend that ignores the preamble exposes that socket to every pen member).
+3. **Explicit core docs contract:** `peer_identity_key` + `allow = "all"` means **the backend is the access control and MUST verify the HMAC and its own allowlist** (pointing it at a backend that ignores the preamble exposes that socket to every pen member).
 
 Hosts that prefer static device-level QUIC filtering can still set `allow = ["@alice/workstation"]`.
 

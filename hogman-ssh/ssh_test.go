@@ -417,9 +417,14 @@ allow_loopback_forward = true
 		t.Fatalf("expected @bob/workstation to pass: %v", err)
 	}
 
-	// 7. Phase-A / null handle: @alice fails closed, while explicit peer:<64-hex> succeeds!
+	// 7. Phase-A / null identity:
+	//    - handle=null, member_id=null fails closed for @alice, passes for explicit peer:<64-hex>
+	//    - handle="alice", member_id=null MUST fail closed (and never panic in VerifyOrPin)
 	if _, err := cfg.Authorize(makeIdentity(testGroupA, "home-server", testPeer1, nil, nil, nil, now), pins); err == nil {
 		t.Fatal("expected Phase-A null handle to fail closed when peer_id not explicitly pinned")
+	}
+	if _, err := cfg.Authorize(makeIdentity(testGroupA, "home-server", testPeer1, nil, strPtr("alice"), strPtr("laptop1"), now), pins); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected handle with null member_id to fail closed with ErrUnauthorized, got: %v", err)
 	}
 	if _, err := cfg.Authorize(makeIdentity(testGroupA, "home-server", testPeer3, nil, nil, nil, now), pins); err != nil {
 		t.Fatalf("expected explicit peer:<64-hex> to pass even with null handle: %v", err)
@@ -629,41 +634,17 @@ func TestSSHServerLiveFunctionalAndAdversarial(t *testing.T) {
 	}
 	_ = chX.Close()
 
-	// 5. direct-tcpip (-L): non-loopback / mapped / 0.0.0.0 / 127.0.0.53 / bad port rejected; 127.0.0.1 & localhost allowed
-	badTargets := []struct {
-		addr string
-		port uint32
-	}{
-		{"0.0.0.0", 80},
-		{"::", 80},
-		{"::ffff:127.0.0.1", 80},
-		{"127.0.0.53", 53},
-		{"169.254.169.254", 80},
-		{"192.168.1.1", 80},
-		{"example.com", 80},
-		{"127.0.0.1", 0},
-		{"127.0.0.1", 70000},
-	}
-	for _, bt := range badTargets {
-		if _, _, err := cli.OpenChannel("direct-tcpip", ssh.Marshal(struct {
-			DestAddr   string
-			DestPort   uint32
-			OriginAddr string
-			OriginPort uint32
-		}{bt.addr, bt.port, "127.0.0.1", 12345})); err == nil {
-			t.Fatalf("expected direct-tcpip to %s:%d to be rejected", bt.addr, bt.port)
-		}
-	}
-
-	// Start a local echo TCP server on 127.0.0.1:0 and verify BOTH 127.0.0.1 and "localhost" succeed
-	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	// 5. direct-tcpip (-L): non-loopback / mapped / 0.0.0.0 / 127.0.0.53 / bad port MUST be rejected
+	//    specifically with ssh.Prohibited (not ConnectionFailed), INCLUDING a live 0.0.0.0:<port>
+	//    positive control where an unguarded dial WOULD succeed!
+	anyLn, err := net.Listen("tcp4", "0.0.0.0:0")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("listen 0.0.0.0:0 positive control: %v", err)
 	}
-	defer echoLn.Close()
+	defer anyLn.Close()
 	go func() {
 		for {
-			c, err := echoLn.Accept()
+			c, err := anyLn.Accept()
 			if err != nil {
 				return
 			}
@@ -673,16 +654,69 @@ func TestSSHServerLiveFunctionalAndAdversarial(t *testing.T) {
 			}(c)
 		}
 	}()
-	echoPort := uint32(echoLn.Addr().(*net.TCPAddr).Port)
+	anyPort := uint32(anyLn.Addr().(*net.TCPAddr).Port)
+
+	badTargets := []struct {
+		addr string
+		port uint32
+	}{
+		// Positive controls against live listening anyLn (dial would succeed without policy!):
+		{"0.0.0.0", anyPort},
+		{"::ffff:127.0.0.1", anyPort},
+		{"127.0.0.53", anyPort},
+		// Unreachable / non-loopback / invalid port policy targets:
+		{"::", 80},
+		{"169.254.169.254", 80},
+		{"192.168.1.1", 80},
+		{"example.com", 80},
+		{"127.0.0.1", 0},
+		{"127.0.0.1", 70000},
+	}
+	// Also add the host's own non-loopback IPv4 interface address(es) against live anyPort!
+	if ifAddrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range ifAddrs {
+			if ipNet, ok := a.(*net.IPNet); ok {
+				if v4 := ipNet.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsUnspecified() {
+					badTargets = append(badTargets, struct {
+						addr string
+						port uint32
+					}{v4.String(), anyPort})
+				}
+			}
+		}
+	}
+	for _, bt := range badTargets {
+		chBad, _, err := cli.OpenChannel("direct-tcpip", ssh.Marshal(struct {
+			DestAddr   string
+			DestPort   uint32
+			OriginAddr string
+			OriginPort uint32
+		}{bt.addr, bt.port, "127.0.0.1", 12345}))
+		if err == nil {
+			_ = chBad.Close()
+			t.Fatalf("expected direct-tcpip to %s:%d to be rejected", bt.addr, bt.port)
+		}
+		var oce *ssh.OpenChannelError
+		if !errors.As(err, &oce) || oce.Reason != ssh.Prohibited {
+			t.Fatalf("expected ssh.Prohibited for direct-tcpip to %s:%d, got err=%v (reason=%v)", bt.addr, bt.port, err, func() any {
+				if oce != nil {
+					return oce.Reason
+				}
+				return nil
+			}())
+		}
+	}
+
+	// Verify literal 127.0.0.1 and "localhost" succeed against the live listener on anyPort
 	for _, goodHost := range []string{"127.0.0.1", "localhost"} {
 		fch, freqs, err := cli.OpenChannel("direct-tcpip", ssh.Marshal(struct {
 			DestAddr   string
 			DestPort   uint32
 			OriginAddr string
 			OriginPort uint32
-		}{goodHost, echoPort, "127.0.0.1", 12345}))
+		}{goodHost, anyPort, "127.0.0.1", 12345}))
 		if err != nil {
-			t.Fatalf("expected direct-tcpip to %s:%d to succeed: %v", goodHost, echoPort, err)
+			t.Fatalf("expected direct-tcpip to %s:%d to succeed: %v", goodHost, anyPort, err)
 		}
 		go ssh.DiscardRequests(freqs)
 		_, _ = io.WriteString(fch, "ping-loopback")
@@ -766,10 +800,13 @@ func TestSSHServerLiveFunctionalAndAdversarial(t *testing.T) {
 // (simulating Layer-0 hogman kick / RevokeDevice) kills not only the interactive shell,
 // but also both `sleep 60 &` (separate job-control PGID!) and `nohup sleep 60 &` within <4s.
 func TestRevocationKillsInteractivePTYAndBackgroundJobs(t *testing.T) {
-	_, sockPath, key, hostPub, _ := startTestServer(t, "", ServerOptions{
+	srv, sockPath, key, hostPub, _ := startTestServer(t, "", ServerOptions{
 		KillGrace:         400 * time.Millisecond,
 		KeepaliveInterval: 10 * time.Second,
 	})
+	// Isolate shell $HOME in a clean temp dir so interactive login shell tests real job control
+	// without spending seconds loading developer-specific ~/.zshrc plugins or prompts.
+	srv.homeDir = shortTempDir(t)
 
 	id := makeIdentity(testGroupA, "home-server", testPeer1, strPtr(testMember1), strPtr("alice"), strPtr("laptop"), time.Now().Unix())
 	cli, rawConn, err := dialSSHWithPreamble(t, sockPath, key, id, "alice", hostPub, nil)
@@ -797,38 +834,93 @@ func TestRevocationKillsInteractivePTYAndBackgroundJobs(t *testing.T) {
 		t.Fatalf("Shell: %v", err)
 	}
 
-	// Launch both a regular background job and a nohup background job inside the interactive PTY shell
-	// and print their PIDs with an unmistakable marker.
-	pidFile := filepath.Join(shortTempDir(t), "pids.txt")
-	cmdLine := fmt.Sprintf("sleep 60 & p1=$!; nohup sleep 60 >/dev/null 2>&1 & p2=$!; printf 'PIDS:%%s:%%s:%%s\\n' \"$$\" \"$p1\" \"$p2\" > %q\n", pidFile)
+	// Synchronize on shell readiness first (login shells like zsh -l may flush early PTY input
+	// during startup rc init), then launch both background jobs and write PIDs atomically.
+	var outMu sync.Mutex
+	var outBuf bytes.Buffer
+	readyCh := make(chan struct{}, 1)
+	pidsDoneCh := make(chan struct{}, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := stdout.Read(buf)
+			if n > 0 {
+				outMu.Lock()
+				outBuf.Write(buf[:n])
+				s := outBuf.String()
+				outMu.Unlock()
+				if strings.Contains(s, "HOGMAN_PTY_READY_OK") {
+					select {
+					case readyCh <- struct{}{}:
+					default:
+					}
+				}
+				if strings.Contains(s, "HOGMAN_PIDS_READY_OK") {
+					select {
+					case pidsDoneCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	readyDeadline := time.Now().Add(15 * time.Second)
+	shellReady := false
+	for !shellReady && time.Now().Before(readyDeadline) {
+		_, _ = io.WriteString(stdin, "printf '%s%s\\n' HOGMAN_PTY _READY_OK\n")
+		select {
+		case <-readyCh:
+			shellReady = true
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	if !shellReady {
+		t.Fatal("interactive login shell never reported readiness within 15s")
+	}
+
+	pidDir := shortTempDir(t)
+	pidTmp := filepath.Join(pidDir, "pids.tmp")
+	pidFile := filepath.Join(pidDir, "pids.txt")
+	cmdLine := fmt.Sprintf(
+		"sleep 60 & p1=$!; nohup sleep 60 >/dev/null 2>&1 & p2=$!; printf 'PIDS:%%s:%%s:%%s\\n' \"$$\" \"$p1\" \"$p2\" > %q && mv %q %q && printf '%%s%%s\\n' HOGMAN_PIDS _READY_OK\n",
+		pidTmp, pidTmp, pidFile,
+	)
 	if _, err := io.WriteString(stdin, cmdLine); err != nil {
 		t.Fatalf("write shell command: %v", err)
 	}
 
-	// Drain stdout asynchronously so PTY buffer never blocks
-	go func() {
-		_, _ = io.Copy(io.Discard, stdout)
-	}()
-
-	var shellPID, p1, p2 int
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		raw, err := os.ReadFile(pidFile)
-		if err == nil && strings.HasPrefix(strings.TrimSpace(string(raw)), "PIDS:") {
-			parts := strings.Split(strings.TrimSpace(string(raw)), ":")
-			if len(parts) == 4 {
-				shellPID, _ = strconv.Atoi(parts[1])
-				p1, _ = strconv.Atoi(parts[2])
-				p2, _ = strconv.Atoi(parts[3])
-				if shellPID > 1 && p1 > 1 && p2 > 1 {
-					break
-				}
-			}
+	// Wait for atomic pidFile creation (immune to 80-col PTY line wrapping) or sentinel stdout.
+	var raw []byte
+	pidDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(pidDeadline) {
+		if b, rErr := os.ReadFile(pidFile); rErr == nil && strings.HasPrefix(strings.TrimSpace(string(b)), "PIDS:") {
+			raw = b
+			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-pidsDoneCh:
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
+	if len(raw) == 0 {
+		outMu.Lock()
+		snap := outBuf.String()
+		outMu.Unlock()
+		t.Fatalf("timed out waiting 15s for interactive shell to record bg PIDs; pty output=%q", snap)
+	}
+	parts := strings.Split(strings.TrimSpace(string(raw)), ":")
+	if len(parts) != 4 || parts[0] != "PIDS" {
+		t.Fatalf("unexpected pidFile contents: %q", string(raw))
+	}
+	shellPID, _ := strconv.Atoi(parts[1])
+	p1, _ := strconv.Atoi(parts[2])
+	p2, _ := strconv.Atoi(parts[3])
 	if shellPID <= 1 || p1 <= 1 || p2 <= 1 {
-		t.Fatalf("failed to capture interactive shell + bg PIDs (shell=%d p1=%d p2=%d)", shellPID, p1, p2)
+		t.Fatalf("invalid captured PIDs (shell=%d p1=%d p2=%d)", shellPID, p1, p2)
 	}
 
 	// Verify both background children are alive before revocation

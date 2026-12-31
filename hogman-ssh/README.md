@@ -2,7 +2,7 @@
 
 Keyless, single-user SSH over [Hogman](https://hogman.network) — zero client SSH keys, zero passwords, zero root privileges, and zero OS DNS or TUN changes.
 
-`hogman-ssh` runs on the host as your normal OS user behind a `0600` Unix domain socket authenticated by Hogman's HMAC-signed `peer_identity_key` preamble (`D-130`). On client machines, it gives you both zero-setup direct access (`hogman-ssh home-server`) and optional OpenSSH integration (`hogman-ssh setup` for stock `ssh`, `scp`, `rsync`, `git`, and VS Code / Cursor Remote-SSH).
+`hogman-ssh` runs on the host as your normal OS user behind a `0600` Unix domain socket authenticated by Hogman's HMAC-signed `peer_identity_key` preamble. On client machines, it gives you both zero-setup direct access (`hogman-ssh home-server`) and optional OpenSSH integration (`hogman-ssh setup` for stock `ssh`, `scp`, `rsync`, `git`, and VS Code / Cursor Remote-SSH).
 
 ## Host Setup (macOS & Linux)
 
