@@ -111,7 +111,7 @@ forbidden_exact = {
 if ws in forbidden_exact:
     sys.exit(f"refusing sensitive system directory as workspace: {ws}")
 
-for sensitive in (home / ".hogman", home / ".ssh", home / "Library" / "Keychains"):
+for sensitive in (home / ".hogman", home / ".hogman-ssh", home / ".ssh", home / "Library" / "Keychains"):
     if is_same_or_under(ws, sensitive):
         sys.exit(f"refusing sensitive host directory as workspace: {ws}")
 ' "$ws" "$home" "$base" "$root"
