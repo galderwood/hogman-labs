@@ -182,6 +182,13 @@ def main(argv: list[str] | None = None) -> int:
     p_tc.add_argument("--option", action="append", default=[])
     p_tc.add_argument("--stale-after", type=int, default=1800)
 
+    p_tass = tk_sub.add_parser("assign")
+    p_tass.add_argument("ref")
+    p_tass.add_argument("--to", "--assignee", dest="assignee", required=True)
+    p_tass.add_argument("--checker", default=None)
+    p_tass.add_argument("--reason", "-m", default="")
+    p_tass.add_argument("--version", type=int, default=None)
+
     p_tcl = tk_sub.add_parser("claim")
     p_tcl.add_argument("ref")
     p_tcl.add_argument("--lease", type=int, default=1800)
@@ -396,6 +403,19 @@ def main(argv: list[str] | None = None) -> int:
                             "depends_on": args.depends_on,
                             "options": args.option,
                             "stale_after_s": args.stale_after,
+                        },
+                    )
+                )
+            elif args.tk_cmd == "assign":
+                _echo(
+                    client.request_json(
+                        "POST",
+                        f"/v1/tickets/{urllib.parse.quote(args.ref)}/assign",
+                        json_body={
+                            "assignee": args.assignee,
+                            "checker": args.checker,
+                            "reason": args.reason,
+                            "expected_version": args.version,
                         },
                     )
                 )
