@@ -874,6 +874,10 @@ class PenHQStore:
         clean_body = body_md.strip()
         clean_assignee = clean_optional_handle(assignee, field_name="assignee")
         clean_checker = clean_optional_handle(checker, field_name="checker")
+        if clean_kind != "human_approval" and not clean_assignee:
+            raise ValidationError(
+                f"assignee is required for '{clean_kind}' tickets (pass assignee/--to so work cannot become orphaned)"
+            )
         if clean_assignee and clean_checker and clean_assignee == clean_checker:
             raise ValidationError("checker must be different from assignee (owner != checker)")
         if stale_after_s < 60 or stale_after_s > MAX_STALE_AFTER_S:
@@ -1500,6 +1504,76 @@ class PenHQStore:
                     ticket_ref=ticket["ref"],
                     ticket_id=tid,
                     summary=f"{ticket['ref']} canceled by @{clean_actor}: {ticket['title']}",
+                )
+            )
+        return ticket, wakes
+
+    def assign_ticket(
+        self,
+        *,
+        ref: str | int,
+        actor: str,
+        actor_peer_id: str,
+        assignee: str,
+        checker: str | None = None,
+        reason: str = "",
+        expected_version: int | None = None,
+    ) -> tuple[dict[str, Any], list[WakeIntent]]:
+        clean_actor = clean_handle(actor, field_name="actor")
+        clean_assignee = clean_handle(assignee, field_name="assignee")
+        clean_checker = clean_optional_handle(checker, field_name="checker")
+        clean_reason = reason.strip()[:4000] if isinstance(reason, str) else ""
+        now_iso = utc_iso()
+
+        with self._lock:
+            row = self._require_ticket_locked(ref)
+            self._check_expected_version_locked(row, expected_version)
+            tid = int(row["id"])
+            if row["status"] in ("done", "canceled"):
+                raise ConflictError(
+                    f"Ticket T-{tid} is already {row['status']}", current=self._serialize_ticket_locked(row)
+                )
+            effective_checker = clean_checker if clean_checker is not None else row["checker"]
+            if effective_checker and clean_assignee == effective_checker:
+                raise ValidationError("checker must be different from assignee (owner != checker)")
+            if row["claimed_by"] and effective_checker and row["claimed_by"] == effective_checker:
+                raise ValidationError("checker must be different from claimed_by (owner != checker)")
+
+            prev_assignee = row["assignee"]
+            self._conn.execute(
+                """
+                UPDATE tickets
+                SET assignee = ?, checker = ?, stale_nudged_at = NULL,
+                    version = version + 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (clean_assignee, effective_checker, now_iso, tid),
+            )
+            self._record_ticket_event_locked(
+                ticket_id=tid,
+                actor=clean_actor,
+                actor_peer_id=actor_peer_id,
+                event_type="assigned",
+                body_md=clean_reason,
+                meta={"previous_assignee": prev_assignee, "assignee": clean_assignee, "checker": effective_checker},
+                now_iso=now_iso,
+            )
+            self._conn.commit()
+            ticket = self._serialize_ticket_locked(self._require_ticket_locked(tid), include_events=True)
+
+        wakes: list[WakeIntent] = []
+        if clean_assignee != clean_actor and (
+            not ticket["blocked_by"] or ticket["kind"] == "human_approval" or ticket["priority"] == "urgent"
+        ):
+            wakes.append(
+                WakeIntent(
+                    target_handle=clean_assignee,
+                    reason="ticket_assigned",
+                    project_slug=ticket["project"],
+                    ticket_ref=ticket["ref"],
+                    ticket_id=tid,
+                    urgent=(ticket["priority"] == "urgent"),
+                    summary=f"{ticket['ref']} assigned to @{clean_assignee} by @{clean_actor}: {ticket['title']}",
                 )
             )
         return ticket, wakes

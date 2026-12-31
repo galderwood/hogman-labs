@@ -382,6 +382,13 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
             {"method": "GET", "path": "/v1/tickets/{ref}", "summary": "Inspect a ticket with events and artifacts."},
             {
                 "method": "POST",
+                "path": "/v1/tickets/{ref}/assign",
+                "summary": "Assign or reassign an open/claimed/in_review ticket (and optional checker) and wake the assignee.",
+                "required": ["assignee"],
+                "body": ["assignee", "checker", "reason", "expected_version"],
+            },
+            {
+                "method": "POST",
                 "path": "/v1/tickets/{ref}/claim",
                 "summary": "Claim an open/expired ticket with a timed lease (409 if blocked_by non-empty).",
                 "body": ["lease_s", "expected_version"],
@@ -950,6 +957,18 @@ def _make_handler(
                 body = self._read_json()
                 exp_v = body.get("expected_version")
 
+                if action == "assign":
+                    ticket, intents = app.store.assign_ticket(
+                        ref=ref,
+                        actor=caller.handle,
+                        actor_peer_id=caller.peer_id,
+                        assignee=body.get("assignee", ""),
+                        checker=body.get("checker"),
+                        reason=body.get("reason", ""),
+                        expected_version=exp_v,
+                    )
+                    self._send_json(200, {**ticket, "wakes": app.dispatcher.dispatch_all(intents)})
+                    return
                 if action == "claim":
                     ticket, intents = app.store.claim_ticket(
                         ref=ref,

@@ -865,6 +865,71 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         ver3 = json.loads(v3_raw)["version"]
         self.assertNotEqual(ver2, ver3)
 
+        # Required assignee on work/bug/review tickets; human_approval still permits unassigned;
+        # POST /v1/tickets/{ref}/assign reassigns + wakes and enforces owner != checker.
+        for kind in ("work", "bug", "review"):
+            st, _, raw = hog.request(
+                "POST",
+                "/v1/tickets",
+                json_body={"project": "api", "kind": kind, "title": f"Orphan {kind}"},
+                headers={"X-Hogman-Peer-Id": DEV_PEER},
+            )
+            self.assertEqual(st, 400, f"{kind} ticket without assignee must be rejected: {raw}")
+
+        st, _, raw = hog.request(
+            "POST",
+            "/v1/tickets",
+            json_body={"project": "api", "kind": "human_approval", "title": "Unassigned human gate"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 201, raw)
+        ha_ref = json.loads(raw)["ref"]
+
+        # Dashboard renders nowrap ref and 'unassigned' without a stray '@'
+        st, _, dash2 = hog.request("GET", "/", headers={"X-Hogman-Peer-Id": DEV_PEER})
+        self.assertEqual(st, 200)
+        self.assertIn(f'<td class="nowrap"><a href="/tickets/{ha_ref}">'.encode("utf-8"), dash2)
+        self.assertNotIn(b"@unassigned", dash2)
+
+        # Reassign via /assign wakes the new assignee and rejects assignee == checker
+        st, _, raw = hog.request(
+            "POST",
+            "/v1/tickets",
+            json_body={"project": "api", "title": "Reassignable", "assignee": "dev", "checker": "reviewer"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 201, raw)
+        ra_ref = json.loads(raw)["ref"]
+
+        st, _, _ = hog.request(
+            "POST",
+            f"/v1/tickets/{ra_ref}/assign",
+            json_body={"assignee": "reviewer"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 400)  # assignee == existing checker rejected
+
+        st, _, raw = hog.request(
+            "POST",
+            f"/v1/tickets/{ra_ref}/assign",
+            json_body={"assignee": "deployer", "reason": "Handoff to deployer"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 200, raw)
+        reassigned = json.loads(raw)
+        self.assertEqual(reassigned["assignee"], "deployer")
+        self.assertEqual(reassigned["wakes"][0]["target"], "deployer")
+        self.assertEqual(reassigned["wakes"][0]["status"], "sent")
+
+        # Cannot assign a canceled ticket (409)
+        st, _, _ = hog.request(
+            "POST",
+            "/v1/tickets/T-2/assign",
+            json_body={"assignee": "deployer"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 409)
+
 
 class TestHogmanWakeWatcher(unittest.TestCase):
     def test_pinned_sender_disjoint_ownership_and_subprocess_delete_after_exec(self) -> None:

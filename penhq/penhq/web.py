@@ -49,6 +49,7 @@ h2 { font-size: 1.15rem; margin-top: 28px; border-bottom: 1px solid var(--border
 .b-urgent { background: #7f1d1d; color: #fca5a5; }
 .b-high { background: #78350f; color: #fcd34d; }
 .meta { font-size: 0.85rem; color: var(--muted); }
+.nowrap { white-space: nowrap; }
 table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
 th { color: var(--muted); font-weight: 600; }
@@ -167,6 +168,12 @@ def _prio_badge(priority: str) -> str:
     return ""
 
 
+def _fmt_handle(handle: str | None) -> str:
+    if not handle:
+        return '<span class="meta">unassigned</span>'
+    return f"@{escape(handle)}"
+
+
 def _render_approval_form(ticket: dict[str, Any]) -> str:
     ref = escape(ticket["ref"])
     opts = ticket.get("options") or ["approve", "reject"]
@@ -200,7 +207,7 @@ def render_dashboard(
                 f"<div>{_status_badge(t['status'])}{_prio_badge(t['priority'])}"
                 f'<a href="/tickets/{escape(t["ref"])}"><strong>{escape(t["ref"])}</strong>: {escape(t["title"])}</a></div>'
                 f'<div class="meta">Project: <a href="/projects/{escape(t["project"])}">{escape(t["project"])}</a> '
-                f"· Requested by @{escape(t['requester'])} · Assigned to @{escape(t['assignee'] or 'unassigned')}</div>"
+                f"· Requested by @{escape(t['requester'])} · Assigned to {_fmt_handle(t['assignee'])}</div>"
                 f"{form_html}</div>"
             )
 
@@ -213,11 +220,11 @@ def render_dashboard(
             blocked = ", ".join(t["blocked_by"]) if t["blocked_by"] else "-"
             rows.append(
                 "<tr>"
-                f'<td><a href="/tickets/{escape(t["ref"])}"><strong>{escape(t["ref"])}</strong></a></td>'
+                f'<td class="nowrap"><a href="/tickets/{escape(t["ref"])}"><strong>{escape(t["ref"])}</strong></a></td>'
                 f'<td><a href="/projects/{escape(t["project"])}">{escape(t["project"])}</a></td>'
                 f"<td>{_status_badge(t['status'])}{_prio_badge(t['priority'])}</td>"
                 f"<td>{escape(t['title'])}</td>"
-                f"<td>@{escape(t['requester'])} &rarr; @{escape(t['assignee'] or 'unassigned')}</td>"
+                f"<td>@{escape(t['requester'])} &rarr; {_fmt_handle(t['assignee'])}</td>"
                 f"<td>{escape('@' + t['checker'] if t['checker'] else '-')}</td>"
                 f"<td>{escape(blocked)}</td>"
                 "</tr>"
@@ -319,7 +326,7 @@ def render_project(
             parts.append(
                 f'<div class="card">{_status_badge(t["status"])}{_prio_badge(t["priority"])}'
                 f'<a href="/tickets/{escape(t["ref"])}"><strong>{escape(t["ref"])}</strong>: {escape(t["title"])}</a>'
-                f'<div class="meta">@{escape(t["requester"])} &rarr; @{escape(t["assignee"] or "unassigned")}</div></div>'
+                f'<div class="meta">@{escape(t["requester"])} &rarr; {_fmt_handle(t["assignee"])}</div></div>'
             )
 
     parts.append("<h2>Active Decisions</h2>")
@@ -364,8 +371,8 @@ def render_ticket(
         f'<span class="badge">{escape(ticket["kind"])}</span>'
         f'<span class="meta">Project: <a href="/projects/{escape(ticket["project"])}">{escape(ticket["project"])}</a> '
         f"· v{ticket['version']}</span></div>",
-        f'<p class="meta">Requester: @{escape(ticket["requester"])} · Assignee: @{escape(ticket["assignee"] or "unassigned")} '
-        f"· Checker: @{escape(ticket['checker'] or 'none')}</p>",
+        f'<p class="meta">Requester: @{escape(ticket["requester"])} · Assignee: {_fmt_handle(ticket["assignee"])} '
+        f"· Checker: {escape('@' + ticket['checker'] if ticket['checker'] else 'none')}</p>",
     ]
     if ticket["depends_on"]:
         parts.append(
