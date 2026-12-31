@@ -14,6 +14,7 @@ Everything in this repository runs strictly in user space against standard Hogma
 | [`ticketsd/`](ticketsd/) | Peer-hosted SQLite WAL ticket and work-coordination daemon with verified peer RBAC, `owner != checker` verification rules, content-addressed artifact bundles, and SSE event streaming. | `listen --http-identity` (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`), `dial --http` | Python 3.11+ stdlib only |
 | [`hogman-auth-bridge/`](hogman-auth-bridge/) | Zero-dependency Go OIDC Identity Provider (`RS256` JWKS, PKCE `S256`, live `/v1/events` revocation) and optional `Remote-User` reverse proxy for zero-login self-hosted apps (Jellyfin, Immich, Tuwunel/Cinny, Forgejo, Navidrome, Filebrowser). | `share --identity-headers`, `api.sock` (`/members`, `/events`) | Go 1.24+ stdlib only |
 | [`penhq/`](penhq/) | Hogman-native team headquarters with org/roles/DND, versioned project briefs (`ETag`/`304`), tickets (`T-n`) with leases, CAS, `owner != checker`, dependency unblocking, human approvals, decisions (`D-n`), FTS5 search, SHA-256 artifacts, zero-login Web UI, `GET /v1` API index, and PO Box wakes (`penhq watch`). | `ALPN_WEB` loopback identity, `listeners` (`http_identity`), `connects`, `api.sock` (`/members`, `/messages`), `inbox --watch` | Python 3.11+ stdlib only |
+| [`hogman-sandbox/`](hogman-sandbox/) | Lightweight per-agent OS sandbox launcher (macOS Seatbelt `sandbox-exec` + Linux `bubblewrap`) for running multiple isolated AI agent pen members on one workstation with zero VMs, zero Docker daemon, and zero Hogman core changes. | Standard `HOGMAN_STATE_DIR`, `hogman daemon`, `knock`, `connects` UDS, `api.sock` | Bash + Python 3.11+ stdlib (`sandbox-exec` on macOS, `bwrap` on Linux) |
 
 ## Requirements
 
@@ -29,6 +30,7 @@ Each project carries its own offline unit test suite:
 PYTHONPATH=hogpool python3 -m unittest discover -s hogpool/tests -v
 PYTHONPATH=ticketsd python3 -m unittest discover -s ticketsd/tests -v
 PYTHONPATH=penhq python3 -m unittest discover -s penhq/tests -v
+PYTHONPATH=hogman-sandbox python3 -m unittest discover -s hogman-sandbox/tests -v
 (cd hogman-auth-bridge && go vet ./... && go test -race -v ./...)
 ```
 
