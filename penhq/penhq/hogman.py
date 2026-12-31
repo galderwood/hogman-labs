@@ -450,7 +450,10 @@ def resolve_hogman_caller(
 
 
 class HogmanWakeDispatcher:
-    """Dispatches Pen HQ WakeIntents natively over Hogman PO Box (`api.sock`)."""
+    """Dispatches Pen HQ WakeIntents natively over Hogman PO Box (`api.sock`),
+    with an optional local wake-hook command (e.g. `hogman-webhook fire {handle}`)
+    for sleeping cloud handles or handles without an active pen peer.
+    """
 
     def __init__(
         self,
@@ -459,11 +462,17 @@ class HogmanWakeDispatcher:
         directory: PenDirectory,
         api_client: HogmanApiClient | None,
         app: str = DEFAULT_WAKE_APP,
+        wake_hook_cmd: list[str] | None = None,
+        wake_hook_handles: frozenset[str] = frozenset(),
+        wake_hook_timeout_s: float = 15.0,
     ) -> None:
         self.store = store
         self.directory = directory
         self.api_client = api_client
         self.app = app
+        self.wake_hook_cmd = list(wake_hook_cmd) if wake_hook_cmd else None
+        self.wake_hook_handles = frozenset(clean_handle(h, field_name="wake_hook_handle") for h in wake_hook_handles)
+        self.wake_hook_timeout_s = max(1.0, float(wake_hook_timeout_s))
 
     def dispatch_all(self, intents: list[WakeIntent]) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
@@ -471,10 +480,41 @@ class HogmanWakeDispatcher:
             results.append(self.dispatch_one(intent))
         return results
 
+    def _run_wake_hook(self, target: str, intent: WakeIntent) -> tuple[str, str | None]:
+        """Run optional local wake hook with shell=False and sanitized metadata env."""
+        assert self.wake_hook_cmd is not None
+        argv = [arg.replace("{handle}", target) for arg in self.wake_hook_cmd]
+        env = dict(os.environ)
+        env["PENHQ_WAKE_TARGET"] = target
+        env["PENHQ_WAKE_REASON"] = intent.reason
+        env["PENHQ_WAKE_PROJECT"] = intent.project_slug or ""
+        env["PENHQ_WAKE_TICKET"] = intent.ticket_ref or ""
+        env["PENHQ_WAKE_URGENT"] = "true" if intent.urgent else "false"
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=self.wake_hook_timeout_s,
+                env=env,
+                check=False,
+            )
+        except Exception as exc:
+            logger.warning("Wake hook failed for @%s: %s", target, type(exc).__name__)
+            return "failed", f"hook_error:{type(exc).__name__}"
+        if proc.returncode == 0:
+            return "sent", None
+        if proc.returncode == 3:
+            # Standard rate-limit / cooldown exit code from `hogman-webhook fire`.
+            return "rate_limited", None
+        logger.warning("Wake hook exited rc=%s for @%s", proc.returncode, target)
+        return "failed", f"hook_exit_{proc.returncode}"
+
     def dispatch_one(self, intent: WakeIntent) -> dict[str, Any]:
+        target = clean_handle(intent.target_handle)
         payload: dict[str, Any] = {
             "event": "penhq.wake",
-            "target": intent.target_handle,
+            "target": target,
             "reason": intent.reason,
             "project": intent.project_slug,
             "ticket": intent.ticket_ref,
@@ -482,7 +522,7 @@ class HogmanWakeDispatcher:
             "urgent": bool(intent.urgent),
             "summary": intent.summary[:240],
         }
-        if not intent.urgent and self.store.is_dnd_active(intent.target_handle):
+        if not intent.urgent and self.store.is_dnd_active(target):
             self.store.record_wake(
                 intent=intent,
                 payload=payload,
@@ -490,58 +530,78 @@ class HogmanWakeDispatcher:
                 status="dnd_deferred",
                 error=None,
             )
-            return {"target": intent.target_handle, "status": "dnd_deferred", "delivered_peers": 0}
-
-        if self.api_client is None:
-            self.store.record_wake(
-                intent=intent,
-                payload=payload,
-                delivered_peers=0,
-                status="no_api_sock",
-                error="Hogman api.sock not configured",
-            )
-            return {"target": intent.target_handle, "status": "no_api_sock", "delivered_peers": 0}
-
-        peers = self.directory.peers_for_handle(intent.target_handle, include_self=False)
-        if not peers:
-            all_peers = self.directory.peers_for_handle(intent.target_handle, include_self=True)
-            status = "self_peer_skipped" if all_peers else "no_pen_peer"
-            self.store.record_wake(
-                intent=intent,
-                payload=payload,
-                delivered_peers=0,
-                status=status,
-                error=None,
-            )
-            return {"target": intent.target_handle, "status": status, "delivered_peers": 0}
+            return {"target": target, "status": "dnd_deferred", "delivered_peers": 0}
 
         delivered = 0
         last_err: str | None = None
-        for peer in peers:
-            ok, _code, err = self.api_client.send_wake(
-                peer_id=peer.peer_id,
-                payload=payload,
-                app=self.app,
-            )
-            if ok:
-                delivered += 1
-            else:
-                last_err = err
+        pobox_status: str
 
-        status = "sent" if delivered > 0 else "failed"
+        if self.api_client is None:
+            pobox_status = "no_api_sock"
+            last_err = "Hogman api.sock not configured"
+        else:
+            peers = self.directory.peers_for_handle(target, include_self=False)
+            if not peers:
+                all_peers = self.directory.peers_for_handle(target, include_self=True)
+                pobox_status = "self_peer_skipped" if all_peers else "no_pen_peer"
+            else:
+                for peer in peers:
+                    ok, _code, err = self.api_client.send_wake(
+                        peer_id=peer.peer_id,
+                        payload=payload,
+                        app=self.app,
+                    )
+                    if ok:
+                        delivered += 1
+                    else:
+                        last_err = err
+                pobox_status = "sent" if delivered > 0 else "failed"
+
+        should_fire_hook = False
+        if self.wake_hook_cmd:
+            if self.wake_hook_handles:
+                should_fire_hook = target in self.wake_hook_handles
+            else:
+                should_fire_hook = pobox_status in ("no_pen_peer", "no_api_sock")
+
+        hook_status: str | None = None
+        hook_err: str | None = None
+        if should_fire_hook:
+            hook_status, hook_err = self._run_wake_hook(target, intent)
+
+        if delivered > 0:
+            status = "sent"
+            final_err = hook_err if hook_status == "failed" else None
+        elif hook_status == "sent":
+            status = "hook_sent"
+            final_err = None
+        elif hook_status == "rate_limited":
+            status = "hook_rate_limited"
+            final_err = None
+        elif hook_status == "failed":
+            status = "failed"
+            final_err = hook_err or last_err
+        else:
+            status = pobox_status
+            final_err = last_err if pobox_status in ("failed", "no_api_sock") else None
+
         self.store.record_wake(
             intent=intent,
             payload=payload,
             delivered_peers=delivered,
             status=status,
-            error=None if delivered > 0 else last_err,
+            error=final_err,
         )
-        return {
-            "target": intent.target_handle,
+        result: dict[str, Any] = {
+            "target": target,
             "status": status,
             "delivered_peers": delivered,
-            "error": None if delivered > 0 else last_err,
         }
+        if hook_status is not None:
+            result["hook_status"] = hook_status
+        if final_err is not None or pobox_status in ("sent", "failed"):
+            result["error"] = final_err
+        return result
 
 
 # ----------------------------------------------------------------------

@@ -21,6 +21,7 @@ import argparse
 import json
 import logging
 import os
+import shlex
 import signal
 import socket
 import socketserver
@@ -1228,6 +1229,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--wake-app", default=DEFAULT_WAKE_APP, help="Hogman PO Box app namespace (default: penhq.wake)."
     )
+    parser.add_argument(
+        "--wake-hook-cmd",
+        default=None,
+        help="Optional local command template (shell=False, supports {handle}) such as "
+        "'hogman-webhook fire {handle} --config /path/to/webhooks.toml' for sleeping cloud bots.",
+    )
+    parser.add_argument(
+        "--wake-hook-handle",
+        action="append",
+        default=[],
+        help="Repeatable handle allowlist that invokes --wake-hook-cmd (even if the handle also has a pen peer). "
+        "If omitted, --wake-hook-cmd runs only as a fallback when a handle has no pen peer.",
+    )
+    parser.add_argument(
+        "--wake-hook-timeout-s",
+        type=float,
+        default=15.0,
+        help="Timeout seconds for each --wake-hook-cmd invocation (default: 15).",
+    )
     parser.add_argument("--stale-sweep-s", type=float, default=30.0, help="Stale-ticket watchdog interval seconds.")
     args = parser.parse_args(argv)
 
@@ -1245,8 +1265,24 @@ def main(argv: list[str] | None = None) -> int:
     else:
         directory = PenDirectory(api_client=api_client, expected_group_id=args.group_id)
 
+    wake_hook_cmd: list[str] | None = None
+    if args.wake_hook_cmd:
+        parsed_cmd = shlex.split(args.wake_hook_cmd)
+        if not parsed_cmd:
+            raise ValueError("--wake-hook-cmd must not be empty")
+        wake_hook_cmd = parsed_cmd
+    wake_hook_handles = frozenset(clean_handle(h, field_name="--wake-hook-handle") for h in args.wake_hook_handle)
+
     store = PenHQStore(Path(args.data_dir))
-    dispatcher = HogmanWakeDispatcher(store=store, directory=directory, api_client=api_client, app=args.wake_app)
+    dispatcher = HogmanWakeDispatcher(
+        store=store,
+        directory=directory,
+        api_client=api_client,
+        app=args.wake_app,
+        wake_hook_cmd=wake_hook_cmd,
+        wake_hook_handles=wake_hook_handles,
+        wake_hook_timeout_s=args.wake_hook_timeout_s,
+    )
     app = PenHQApp(
         pen=args.pen,
         store=store,

@@ -1,0 +1,51 @@
+# Example hogman-webhook configuration (MUST be chmod 0600 on Unix).
+#
+# Never commit real tokens or webhook URLs containing secrets. Use
+# auth_header_env or a separate 0600 auth_header_file.
+
+# Optional overrides (defaults: .hogman-webhook-state.json next to this file, `hogman` on PATH)
+# state_file = "/var/lib/hogman-webhook/state.json"
+# hogman_bin = "/usr/local/bin/hogman"
+
+# 1. Wake a sleeping cloud AI bot when an authorized peer sends a PO Box envelope
+#    (or when a co-located app like penhq runs `hogman-webhook fire cloud-bot`).
+[rules.cloud-bot]
+pen = "my-pen"
+event = "pobox_direct_received"
+app = "webhook.cloud-bot"
+allow_senders = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+match_target = "cloud-bot"
+url = "https://hooks.example.com/agents/cloud-bot/wake"
+auth_header_env = "CLOUD_BOT_WEBHOOK_AUTH"
+payload_mode = "fixed"
+fixed_body = '{"prompt":"You have a new wake on penhq. Check your inbox."}'
+min_interval_secs = 60
+max_per_day = 200
+delete_after_2xx = true
+timeout_secs = 15
+
+# 2. Forward pen membership joins (metadata-only) to an ops alert webhook
+[rules.ops-joins]
+pen = "my-pen"
+event = "member_joined"
+url = "https://alerts.example.com/hooks/hogman-ops"
+auth_header_file = "/etc/hogman-webhook/ops-auth.token"
+payload_mode = "event"
+min_interval_secs = 10
+max_per_day = 500
+timeout_secs = 10
+
+# 3. Trigger a local loopback agent hook on 127.0.0.1 (explicit opt-in; localhost forbidden)
+[rules.local-agent]
+pen = "my-pen"
+event = "pobox_direct_received"
+app = "penhq.wake"
+allow_senders = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+url = "http://127.0.0.1:18789/wake"
+allow_loopback_http = true
+payload_mode = "fixed"
+fixed_body = '{"event":"wake"}'
+min_interval_secs = 5
+max_per_day = 1000
+delete_after_2xx = true
+timeout_secs = 5

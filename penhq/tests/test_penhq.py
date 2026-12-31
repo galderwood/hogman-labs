@@ -993,6 +993,160 @@ class TestHogmanWakeWatcher(unittest.TestCase):
             self.assertIn(MSG_1, del_calls[0])
             self.assertNotIn(MSG_2, del_calls[0])
 
+    def test_wake_hook_fallback_and_explicit_handle_allowlist(self) -> None:
+        from penhq.store import WakeIntent
+
+        with tempfile.TemporaryDirectory(prefix="penhq-hook-test-") as tmp:
+            root = Path(tmp)
+            api_sock = root / "api.sock"
+            mock_api, sent_wakes, _ = _start_mock_api_sock(api_sock)
+            store = PenHQStore(root / "data")
+            hook_log = root / "hook_calls.jsonl"
+            hook_rc_file = root / "hook_rc.txt"
+            hook_rc_file.write_text("0", encoding="utf-8")
+
+            hook_script = root / "wake-hook.py"
+            hook_script.write_text(
+                textwrap.dedent(
+                    f"""\
+                    #!{sys.executable}
+                    import json, os, sys
+                    from pathlib import Path
+                    rec = {{
+                        "argv": sys.argv[1:],
+                        "target": os.environ.get("PENHQ_WAKE_TARGET"),
+                        "reason": os.environ.get("PENHQ_WAKE_REASON"),
+                        "ticket": os.environ.get("PENHQ_WAKE_TICKET"),
+                        "urgent": os.environ.get("PENHQ_WAKE_URGENT"),
+                    }}
+                    with open({str(hook_log)!r}, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(rec) + "\\n")
+                    sys.exit(int(Path({str(hook_rc_file)!r}).read_text(encoding="utf-8").strip()))
+                    """
+                ),
+                encoding="utf-8",
+            )
+            hook_script.chmod(stat.S_IRWXU)
+
+            try:
+                api_client = HogmanApiClient(sock_path=api_sock, pen=PEN)
+                directory = PenDirectory(api_client=api_client, expected_group_id=GROUP_ID)
+
+                # 1. Fallback mode (empty wake_hook_handles): fires ONLY when target has no pen peer
+                fallback_disp = HogmanWakeDispatcher(
+                    store=store,
+                    directory=directory,
+                    api_client=api_client,
+                    wake_hook_cmd=[str(hook_script), "fire", "{handle}"],
+                )
+                r_cloud = fallback_disp.dispatch_one(
+                    WakeIntent(
+                        target_handle="cloud-bot",
+                        reason="assigned",
+                        project_slug="core",
+                        ticket_ref="T-10",
+                        summary="Check inbox",
+                    )
+                )
+                self.assertEqual(r_cloud["status"], "hook_sent")
+                self.assertEqual(r_cloud["hook_status"], "sent")
+                self.assertEqual(len(sent_wakes), 0)
+
+                # Existing pen peer (@dev) gets PO Box ONLY, NOT the fallback hook
+                r_dev = fallback_disp.dispatch_one(
+                    WakeIntent(
+                        target_handle="dev",
+                        reason="assigned",
+                        project_slug="core",
+                        ticket_ref="T-11",
+                        summary="Work item",
+                    )
+                )
+                self.assertEqual(r_dev["status"], "sent")
+                self.assertNotIn("hook_status", r_dev)
+                self.assertEqual(len(sent_wakes), 1)
+
+                # 2. Explicit wake_hook_handles: fires BOTH PO Box + hook for listed sleeping pen member (@reviewer)
+                explicit_disp = HogmanWakeDispatcher(
+                    store=store,
+                    directory=directory,
+                    api_client=api_client,
+                    wake_hook_cmd=[str(hook_script), "fire", "{handle}"],
+                    wake_hook_handles=frozenset({"reviewer", "cloud-bot"}),
+                )
+                r_rev = explicit_disp.dispatch_one(
+                    WakeIntent(
+                        target_handle="reviewer",
+                        reason="verify_requested",
+                        project_slug="core",
+                        ticket_ref="T-12",
+                        summary="Please review",
+                    )
+                )
+                self.assertEqual(r_rev["status"], "sent")
+                self.assertEqual(r_rev["hook_status"], "sent")
+                self.assertEqual(len(sent_wakes), 2)
+
+                # 3. DND suppresses BOTH PO Box and wake hook when non-urgent
+                store.upsert_org_member(handle="cloud-bot", kind="agent", role="worker", summary="Cloud bot")
+                store.set_dnd(handle="cloud-bot", enabled=True, duration_minutes=30)
+                calls_before_dnd = len(hook_log.read_text(encoding="utf-8").splitlines())
+                r_dnd = explicit_disp.dispatch_one(
+                    WakeIntent(
+                        target_handle="cloud-bot",
+                        reason="mention",
+                        project_slug="core",
+                        summary="Non-urgent ping",
+                    )
+                )
+                self.assertEqual(r_dnd["status"], "dnd_deferred")
+                self.assertEqual(len(hook_log.read_text(encoding="utf-8").splitlines()), calls_before_dnd)
+
+                # 4. rc == 3 from hogman-webhook fire maps cleanly to hook_rate_limited
+                hook_rc_file.write_text("3", encoding="utf-8")
+                r_rl = explicit_disp.dispatch_one(
+                    WakeIntent(
+                        target_handle="cloud-bot",
+                        reason="urgent_mention",
+                        project_slug="core",
+                        urgent=True,
+                        summary="Urgent ping",
+                    )
+                )
+                self.assertEqual(r_rl["status"], "hook_rate_limited")
+                self.assertEqual(r_rl["hook_status"], "rate_limited")
+
+                # 5. When PO Box succeeds (delivered > 0) AND explicit wake hook fails (rc=1),
+                #    status remains "sent" while hook_err is preserved in store.list_wakes() for observability.
+                hook_rc_file.write_text("1", encoding="utf-8")
+                r_partial = explicit_disp.dispatch_one(
+                    WakeIntent(
+                        target_handle="reviewer",
+                        reason="verify_requested",
+                        project_slug="core",
+                        ticket_ref="T-13",
+                        summary="Broken webhook auth check",
+                    )
+                )
+                self.assertEqual(r_partial["status"], "sent")
+                self.assertEqual(r_partial["hook_status"], "failed")
+                self.assertEqual(r_partial["error"], "hook_exit_1")
+                latest_wakes = store.list_recent_wakes(limit=5)
+                self.assertEqual(latest_wakes[0]["status"], "sent")
+                self.assertEqual(latest_wakes[0]["error"], "hook_exit_1")
+
+                logged = [json.loads(ln) for ln in hook_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(
+                    [c["argv"] for c in logged],
+                    [["fire", "cloud-bot"], ["fire", "reviewer"], ["fire", "cloud-bot"], ["fire", "reviewer"]],
+                )
+                self.assertEqual(logged[0]["ticket"], "T-10")
+                self.assertEqual(logged[2]["urgent"], "true")
+            finally:
+                store.close()
+                mock_api.shutdown()
+                mock_api.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
