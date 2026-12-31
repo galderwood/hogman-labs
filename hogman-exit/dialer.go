@@ -19,6 +19,8 @@ type Resolver interface {
 type BoundInterface struct {
 	Name  string
 	Index int
+	HasV4 bool
+	HasV6 bool
 }
 
 // ResolveInterfaceFunc resolves and verifies that the target egress interface is UP
@@ -74,7 +76,8 @@ func DefaultResolveInterface(ifaceName string, bindIP netip.Addr) (BoundInterfac
 				return BoundInterface{}, fmt.Errorf("%w: %s does not hold %s", ErrBindInterfaceDown, ifaceName, bindIP)
 			}
 		}
-		return BoundInterface{Name: iface.Name, Index: iface.Index}, nil
+		hasV4, hasV6 := interfaceFamilies(iface)
+		return BoundInterface{Name: iface.Name, Index: iface.Index, HasV4: hasV4, HasV6: hasV6}, nil
 	}
 
 	if bindIP.IsValid() {
@@ -89,13 +92,44 @@ func DefaultResolveInterface(ifaceName string, bindIP netip.Addr) (BoundInterfac
 			}
 			hasIP, err := interfaceHasAddr(iface, bindIP)
 			if err == nil && hasIP {
-				return BoundInterface{Name: iface.Name, Index: iface.Index}, nil
+				hasV4, hasV6 := interfaceFamilies(iface)
+				return BoundInterface{Name: iface.Name, Index: iface.Index, HasV4: hasV4, HasV6: hasV6}, nil
 			}
 		}
 		return BoundInterface{}, fmt.Errorf("%w: no active UP interface holds %s", ErrBindInterfaceDown, bindIP)
 	}
 
 	return BoundInterface{}, nil
+}
+
+func interfaceFamilies(iface *net.Interface) (hasV4, hasV6 bool) {
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return false, false
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.Is4() {
+			hasV4 = true
+		} else if addr.Is6() && !addr.IsLinkLocalUnicast() {
+			hasV6 = true
+		}
+	}
+	return hasV4, hasV6
 }
 
 func interfaceHasAddr(iface *net.Interface, target netip.Addr) (bool, error) {
@@ -188,8 +222,24 @@ func (d *SafeDialer) DialDomain(ctx context.Context, host string, port uint16) (
 		return nil, err
 	}
 
+	lookupNet := d.Policy.LookupNetwork()
+	if lookupNet == "ip" && boundIface != nil {
+		if boundIface.HasV4 && !boundIface.HasV6 {
+			lookupNet = "ip4"
+		} else if boundIface.HasV6 && !boundIface.HasV4 {
+			lookupNet = "ip6"
+		}
+	}
+
+	lookupHost := host
+	// When using an explicit --dns-server, append a trailing dot so Go's pure-Go resolver
+	// treats the name as an FQDN and skips /etc/resolv.conf search suffixes.
+	if d.DNSServer.IsValid() && d.Resolver == nil && !strings.HasSuffix(lookupHost, ".") {
+		lookupHost += "."
+	}
+
 	resolver := d.resolverFor(boundIface)
-	ips, err := resolver.LookupNetIP(dialCtx, d.Policy.LookupNetwork(), host)
+	ips, err := resolver.LookupNetIP(dialCtx, lookupNet, lookupHost)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrHostUnreachable, err)
 	}

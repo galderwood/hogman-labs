@@ -299,64 +299,95 @@ func mapDialErrorToReply(err error) byte {
 	return repGeneralFailure
 }
 
-// idleConn resets read/write deadlines on every successful I/O call.
-type idleConn struct {
-	net.Conn
-	timeout time.Duration
+// activityReader bumps a shared atomic last-activity timestamp whenever bytes flow.
+type activityReader struct {
+	r    io.Reader
+	last *atomic.Int64
 }
 
-func (c *idleConn) Read(p []byte) (int, error) {
-	if c.timeout > 0 {
-		_ = c.Conn.SetReadDeadline(time.Now().Add(c.timeout))
+func (a *activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.last.Store(time.Now().UnixNano())
 	}
-	return c.Conn.Read(p)
-}
-
-func (c *idleConn) Write(p []byte) (int, error) {
-	if c.timeout > 0 {
-		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.timeout))
-	}
-	return c.Conn.Write(p)
+	return n, err
 }
 
 type closeWriter interface {
 	CloseWrite() error
 }
 
+// relay bidirectionally copies bytes between client and upstream.
+// Idle timeout triggers ONLY when neither direction has transferred any bytes
+// for idleTimeout (so active one-way downloads/streams are never truncated).
 func relay(ctx context.Context, client, upstream net.Conn, idleTimeout time.Duration) {
-	ic := &idleConn{Conn: client, timeout: idleTimeout}
-	iu := &idleConn{Conn: upstream, timeout: idleTimeout}
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
 
 	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = client.SetDeadline(time.Now())
+			_ = upstream.SetDeadline(time.Now())
 			_ = client.Close()
 			_ = upstream.Close()
-		case <-done:
+		})
+	}
+
+	// Single watchdog goroutine handles both context cancellation and shared bidirectional idle timeout.
+	go func() {
+		if idleTimeout <= 0 {
+			select {
+			case <-ctx.Done():
+				closeBoth()
+			case <-done:
+			}
+			return
+		}
+		timer := time.NewTimer(idleTimeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				closeBoth()
+				return
+			case <-done:
+				return
+			case <-timer.C:
+				elapsed := time.Since(time.Unix(0, lastActivity.Load()))
+				if elapsed >= idleTimeout {
+					closeBoth()
+					return
+				}
+				timer.Reset(idleTimeout - elapsed)
+			}
 		}
 	}()
+
+	cr := &activityReader{r: client, last: &lastActivity}
+	ur := &activityReader{r: upstream, last: &lastActivity}
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	copyDir := func(dst io.Writer, rawDst net.Conn, src io.Reader, rawSrc net.Conn) {
+	copyDir := func(dst net.Conn, src io.Reader, rawSrc net.Conn) {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		_, err := io.CopyBuffer(dst, src, buf)
 		if err == nil {
-			if cw, ok := rawDst.(closeWriter); ok {
+			if cw, ok := dst.(closeWriter); ok {
 				_ = cw.CloseWrite()
 				return
 			}
 		}
 		// On error (or non-half-closeable conn), wake the peer direction promptly.
-		_ = rawDst.SetDeadline(time.Now())
+		_ = dst.SetDeadline(time.Now())
 		_ = rawSrc.SetDeadline(time.Now())
 	}
 
-	go copyDir(iu, upstream, ic, client)
-	go copyDir(ic, client, iu, upstream)
+	go copyDir(upstream, cr, client)
+	go copyDir(client, ur, upstream)
 	wg.Wait()
 	close(done)
 }

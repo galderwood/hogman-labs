@@ -325,15 +325,18 @@ func (p *Policy) refreshLocalAddrs() error {
 	return nil
 }
 
-func (p *Policy) isHostLocalAddr(addr netip.Addr) (bool, error) {
+func (p *Policy) isHostLocalAddr(addr netip.Addr, forceRefreshOnMiss bool) (bool, error) {
 	p.localMu.RLock()
 	fresh := p.localAddrs != nil && time.Since(p.localUpdated) < p.localCacheTTL
 	if fresh {
 		_, hit := p.localAddrs[addr]
 		p.localMu.RUnlock()
-		return hit, nil
+		if hit || !forceRefreshOnMiss {
+			return hit, nil
+		}
+	} else {
+		p.localMu.RUnlock()
 	}
-	p.localMu.RUnlock()
 
 	if err := p.refreshLocalAddrs(); err != nil {
 		// Fail closed if host interface enumeration fails.
@@ -343,6 +346,15 @@ func (p *Policy) isHostLocalAddr(addr netip.Addr) (bool, error) {
 	_, hit := p.localAddrs[addr]
 	p.localMu.RUnlock()
 	return hit, nil
+}
+
+func isPrivateOrNonGlobal(addr netip.Addr) bool {
+	for _, priv := range privateNonPublicPrefixes {
+		if priv.Contains(addr) {
+			return true
+		}
+	}
+	return addr.Is6() && !ipv6GlobalUnicast.Contains(addr)
 }
 
 // LookupNetwork returns the address-family-locked network string for net.Resolver.LookupNetIP.
@@ -392,7 +404,9 @@ func (p *Policy) CheckAddr(raw netip.Addr) (netip.Addr, error) {
 
 	// 1c. Unconditional hard block for ALL of the exit host's own interface addresses
 	// (prevents pivoting via the host's LAN IP to 0.0.0.0-bound local services even in --mode lan).
-	isLocal, err := p.isHostLocalAddr(addr)
+	// Force a live refresh on cache miss for private/LAN destinations so a newly assigned
+	// DHCP LAN IP cannot slip through the TTL window.
+	isLocal, err := p.isHostLocalAddr(addr, isPrivateOrNonGlobal(addr))
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("%w: failed to verify host interface addresses", ErrPolicyBlocked)
 	}

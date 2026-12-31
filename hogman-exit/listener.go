@@ -160,22 +160,40 @@ func ensurePrivateUnixDir(dir string) error {
 		return fmt.Errorf("stat socket parent %q: %w", cleanDir, err)
 	}
 
-	// Walk up to find the nearest existing ancestor; refuse if that ancestor is a symlink.
-	parent := filepath.Dir(cleanDir)
-	if parentInfo, err := os.Lstat(parent); err == nil {
-		if parentInfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing Unix socket creation under symlink parent %q", parent)
+	// Walk up to find the nearest existing ancestor; refuse if that ancestor is a symlink
+	// or non-directory, then create each missing child component one by one with mode 0700.
+	var missing []string
+	cur := cleanDir
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing Unix socket creation under symlink ancestor %q", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("Unix socket ancestor %q is not a directory", cur)
+			}
+			break
 		}
-		if !parentInfo.IsDir() {
-			return fmt.Errorf("Unix socket grandparent %q is not a directory", parent)
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat socket ancestor %q: %w", cur, err)
 		}
+		missing = append(missing, cur)
+		next := filepath.Dir(cur)
+		if next == cur {
+			return fmt.Errorf("cannot locate existing ancestor for %q", cleanDir)
+		}
+		cur = next
 	}
 
-	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
-		return fmt.Errorf("creating socket parent dir %q: %w", cleanDir, err)
-	}
-	if err := os.Chmod(cleanDir, 0o700); err != nil {
-		return fmt.Errorf("chmod 0700 on socket parent dir %q: %w", cleanDir, err)
+	for i := len(missing) - 1; i >= 0; i-- {
+		seg := missing[i]
+		if err := os.Mkdir(seg, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("creating socket parent dir %q: %w", seg, err)
+		}
+		if err := os.Chmod(seg, 0o700); err != nil {
+			return fmt.Errorf("chmod 0700 on socket parent dir %q: %w", seg, err)
+		}
 	}
 	info, err := os.Lstat(cleanDir)
 	if err != nil {

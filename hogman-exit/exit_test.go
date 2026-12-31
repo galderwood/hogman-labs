@@ -930,3 +930,117 @@ func TestMaxConnsEnforcement(t *testing.T) {
 		t.Fatalf("expected 3rd connection beyond MaxConns=2 to be refused, got reply %x", buf)
 	}
 }
+
+func TestRelayActiveOneWayStreamNotTruncatedAndIdleTornDown(t *testing.T) {
+	// Regression test for #6874: active one-way download (upstream writes 45 x 1 KiB
+	// every 20ms = ~900ms while client writes nothing and never half-closes) MUST NOT
+	// be cut off by a 300ms idle timeout.
+	clientLocal, clientRelay := net.Pipe()
+	upstreamRelay, upstreamRemote := net.Pipe()
+	defer clientLocal.Close()
+	defer upstreamRemote.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		defer clientRelay.Close()
+		defer upstreamRelay.Close()
+		relay(ctx, clientRelay, upstreamRelay, 300*time.Millisecond)
+	}()
+
+	const (
+		chunks    = 45
+		chunkSize = 1024
+		totalWant = chunks * chunkSize
+	)
+	chunk := bytes.Repeat([]byte("A"), chunkSize)
+
+	writeErr := make(chan error, 1)
+	go func() {
+		defer upstreamRemote.Close()
+		for i := 0; i < chunks; i++ {
+			if _, err := upstreamRemote.Write(chunk); err != nil {
+				writeErr <- err
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		writeErr <- nil
+	}()
+
+	got, readErr := io.ReadAll(clientLocal)
+	if readErr != nil {
+		t.Fatalf("client read error: %v", readErr)
+	}
+	if wErr := <-writeErr; wErr != nil {
+		t.Fatalf("upstream write error: %v", wErr)
+	}
+	if len(got) != totalWant {
+		t.Fatalf("one-way stream truncated: received %d of %d bytes", len(got), totalWant)
+	}
+	_ = clientLocal.Close()
+	select {
+	case <-relayDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("relay did not exit after stream finished")
+	}
+
+	// Subtest 2: when BOTH sides are truly idle, relay MUST tear down promptly.
+	cLocal2, cRelay2 := net.Pipe()
+	uRelay2, uRemote2 := net.Pipe()
+	defer cLocal2.Close()
+	defer uRemote2.Close()
+
+	idleDone := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(idleDone)
+		relay(ctx, cRelay2, uRelay2, 150*time.Millisecond)
+	}()
+
+	select {
+	case <-idleDone:
+		elapsed := time.Since(start)
+		if elapsed < 120*time.Millisecond {
+			t.Fatalf("idle relay exited too early (%s)", elapsed)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("truly idle relay was not torn down within 1s (idle=150ms)")
+	}
+}
+
+func TestPolicyRefreshesHostIPOnPrivateDestinationMiss(t *testing.T) {
+	// Verify a newly assigned DHCP LAN IP on the exit host is caught immediately
+	// even inside the 10s cache TTL when checking a private destination.
+	var mu sync.Mutex
+	localIPs := []netip.Addr{netip.MustParseAddr("192.168.1.50")}
+
+	pol := mustPolicy(t, PolicyConfig{
+		Mode:          ModeLAN,
+		LocalCacheTTL: 10 * time.Minute,
+		LocalAddrsFn: func() ([]netip.Addr, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]netip.Addr, len(localIPs))
+			copy(out, localIPs)
+			return out, nil
+		},
+	})
+
+	// Initially 192.168.1.99 is another LAN host -> allowed in --mode lan.
+	if _, err := pol.CheckAddr(netip.MustParseAddr("192.168.1.99")); err != nil {
+		t.Fatalf("expected 192.168.1.99 allowed before DHCP assignment: %v", err)
+	}
+
+	// Host acquires 192.168.1.99 on a local interface -> must be blocked immediately!
+	mu.Lock()
+	localIPs = append(localIPs, netip.MustParseAddr("192.168.1.99"))
+	mu.Unlock()
+
+	if _, err := pol.CheckAddr(netip.MustParseAddr("192.168.1.99")); !errors.Is(err, ErrPolicyBlocked) {
+		t.Fatalf("expected newly assigned host LAN IP 192.168.1.99 to be blocked immediately, got %v", err)
+	}
+}
