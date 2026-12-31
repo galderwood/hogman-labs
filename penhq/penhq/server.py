@@ -236,6 +236,11 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
             "verify_transitions": {"pass": "done", "reject": "open"},
             "human_approval": "Only human/owner members can resolve blocked_human tickets via /approve (403 Forbidden).",
             "optimistic_cas": "Pass expected_version on ticket mutations to detect concurrent edits (409 Conflict with error.current).",
+            "stale_reminders": (
+                "Expired claimed leases return to open with a lease_expired wake; untouched in_review tickets send "
+                "one ticket_stale reminder to the checker after stale_after_s. Unclaimed open backlog tickets do not "
+                "fire stale wakes."
+            ),
         },
         "routes": [
             {"method": "GET", "path": "/healthz", "summary": "Unauthenticated liveness check."},

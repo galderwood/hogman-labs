@@ -327,12 +327,13 @@ class TestPenHQStore(unittest.TestCase):
         self.assertEqual(dec_wakes[0].target_handle, "dev")
 
         # Sticky inbox vs log ack: log mention disappears on ack, assigned ticket stays!
-        self.store.create_ticket(
+        sticky_t, _ = self.store.create_ticket(
             project_slug="core",
             title="Sticky task for deployer",
             actor="dev",
             actor_peer_id=DEV_PEER,
             assignee="deployer",
+            checker="reviewer",
             stale_after_s=60,
         )
         self.store.post_log_entry(
@@ -350,11 +351,36 @@ class TestPenHQStore(unittest.TestCase):
         self.assertEqual(after["counts"]["unread_mentions"], 0)
         self.assertEqual(after["counts"]["assigned"], 1)  # Sticky!
 
-        # Stale sweep sends ONE reminder after stale_after_s and doesn't duplicate
-        future = time.time() + 120
-        stale_wakes = self.store.sweep_stale_tickets(now_ts=future)
-        self.assertEqual([(w.target_handle, w.reason) for w in stale_wakes], [("deployer", "ticket_stale")])
-        self.assertEqual(self.store.sweep_stale_tickets(now_ts=future + 60), [])
+        # Unclaimed `open` backlog tickets must NOT fire ticket_stale wakes on a timer
+        future = time.time() + 3600
+        self.assertEqual(self.store.sweep_stale_tickets(now_ts=future), [])
+
+        # Claimed tickets DO fire lease_expired once their lease expires and return to open
+        self.store.claim_ticket(
+            ref=sticky_t["ref"],
+            actor="deployer",
+            actor_peer_id=DEPLOY_PEER,
+            lease_s=60,
+        )
+        lease_wakes = self.store.sweep_stale_tickets(now_ts=time.time() + 120)
+        self.assertEqual(
+            {(w.target_handle, w.reason) for w in lease_wakes},
+            {("deployer", "lease_expired"), ("dev", "lease_expired")},
+        )
+        self.assertEqual(self.store.get_ticket(sticky_t["ref"])["status"], "open")
+        self.assertEqual(self.store.sweep_stale_tickets(now_ts=time.time() + 7200), [])
+
+        # Submitted `in_review` tickets DO send ONE ticket_stale reminder to checker after stale_after_s
+        self.store.claim_ticket(ref=sticky_t["ref"], actor="deployer", actor_peer_id=DEPLOY_PEER)
+        self.store.submit_for_review(
+            ref=sticky_t["ref"],
+            actor="deployer",
+            actor_peer_id=DEPLOY_PEER,
+            summary_md="Ready for verification.",
+        )
+        stale_wakes = self.store.sweep_stale_tickets(now_ts=time.time() + 120)
+        self.assertEqual([(w.target_handle, w.reason) for w in stale_wakes], [("reviewer", "ticket_stale")])
+        self.assertEqual(self.store.sweep_stale_tickets(now_ts=time.time() + 240), [])
 
         # Decisions & supersede + FTS5 search
         d1 = self.store.create_decision(

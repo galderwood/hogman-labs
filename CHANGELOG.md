@@ -5,6 +5,7 @@ All notable changes to `hogman-labs` are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- `penhq/`: restricted `ticket_stale` reminders to untouched `in_review` tickets (so unclaimed `open` backlog/deferred tickets stay in the assignee's sticky inbox without firing timer wakes, while expired `claimed` leases continue to fire `lease_expired`), and switched stale age calculation to DST-safe UTC (`calendar.timegm`).
 - `penhq/`: `work`, `bug`, and `review` tickets now require an `assignee` at creation (preventing orphaned backlog tickets), added `POST /v1/tickets/{ref}/assign` + `penhq ticket assign` (enforcing `owner != checker` and waking the assignee), and fixed Web UI ref wrapping (`nowrap`) and `@unassigned` formatting.
 - `penhq/`: added `GET /v1/state-version` and same-origin `/ui/live.js` so open Web UI pages automatically refresh `<main>` in place every 5s (and on tab focus) whenever tickets, approvals, logs, decisions, or wakes change, without interrupting active form inputs or weakening the `default-src 'self'` CSP.
 - `hogman-webhook/` & `penhq/`: `resolve_hogman_bin` now honors the `HOGMAN_BIN` environment variable before falling back to `PATH` so generated OS service units (`D-129` `[services.<name>]`) work cleanly under restricted `launchd`/`systemd` environments without editing `PATH`.
