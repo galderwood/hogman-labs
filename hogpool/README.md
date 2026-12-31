@@ -1,38 +1,49 @@
 # hogpool
 
-A small user-space multi-host compute router built on top of Hogman's `api.sock`, `dial.sock`, and `hogman listen --http-identity` developer APIs.
+Pool local LLM servers (Ollama, `llama-server`, vLLM, or any OpenAI-compatible HTTP backend) across multiple machines in your [Hogman](https://hogman.network) pen behind one local endpoint.
 
-It pools local OpenAI/Ollama-compatible HTTP servers across machines in a private Hogman pen — with zero open ports, zero TLS certificates to manage, zero API keys to rotate, and zero third-party Python dependencies.
+Point your editor, agent, or `curl` at `http://127.0.0.1:18080`, and `hogpool` routes each request to a machine in your pen that has the requested model loaded — streaming tokens back over Hogman with automatic failover and no open ports or API keys to manage.
 
-## How It Works
+Built with Python 3.11+ (standard library only) for Hogman 0.2.15+.
 
-1. **Worker discovery (`api.sock`):** Reads `GET /v1/pens/{pen}/shares` (`stream_services[]`) cross-checked against `GET /v1/pens/{pen}/members` (`is_host: true`) and subscribes to `GET /v1/events` (`Accept: application/x-ndjson`) so workers are added or evicted live as pen membership or host status changes. Accepts `--static-peer <64-hex>` for GMK-free sidecar hosts.
-2. **Active health & model probes (`dial.sock`):** Opens short streams over `<api_dir>/dial.sock` to each active worker and calls `GET /health` to learn its loaded models and EWMA latency.
-3. **Model-aware streaming proxy (`dial.sock` → `listen --http-identity`):** Routes incoming HTTP/1.1 requests (including `text/event-stream` token streams) to healthy workers advertising the requested `"model"`, ordered by `(in_flight, ewma_rtt_ms)`. Automatically fails over to the next healthy worker on dial errors or `502`/`503` drain responses.
+## What It Does
 
-## Files
+1. **Discovers workers automatically:** Watches your Hogman pen for hosts exposing the configured service (for example `ollama`) and updates the pool live when machines join, leave, or are revoked.
+2. **Tracks models and latency:** Periodically checks each worker's `/health` endpoint to learn which models are loaded and measures response time.
+3. **Routes and fails over:** Sends incoming OpenAI/Ollama requests (including SSE token streams) to the least-busy healthy worker hosting that model, and falls back to the next worker if one disconnects or returns `502`/`503`.
 
-- `router.py` — `HogpoolRouter` local HTTP gateway, `api.sock` discovery/event watcher, and coalescing-safe `dial.sock` client.
-- `mock_worker.py` — Mock Ollama/OpenAI-compatible Unix-socket worker supporting `/health`, `/api/tags`, `/v1/chat/completions` (JSON + SSE streaming), and `/admin/drain` (`503`).
-- `tests/test_hogpool.py` — Self-contained offline unit tests using mock `api.sock` and `dial.sock` endpoints.
+## Quickstart
 
-## Running with Hogman (`>= 0.2.12`)
+### 1. Expose a worker on each GPU machine
 
-### 1. On each worker machine (`is_host = true`)
-
-Expose a local Unix-socket backend (such as `mock_worker.py`, or a local bridge in front of Ollama / `llama-server`) using `hogman listen --http-identity`:
+Start a local Unix-socket worker (using the included `mock_worker.py` to test, or a local proxy in front of Ollama / `llama-server`):
 
 ```sh
-# Start the sample mock worker on a 0600 socket inside a 0700 directory:
-python3 mock_worker.py --socket /tmp/hogpool-worker/worker.sock --name gpu-a --models llama3-8b,coder-32b
-
-# Expose it to your router peer over your pen:
-hogman listen --pen my-pen --http-identity --allow-peer @router/box ollama /tmp/hogpool-worker/worker.sock
+mkdir -m 0700 -p /tmp/hogpool-worker
+python3 hogpool/mock_worker.py \
+  --socket /tmp/hogpool-worker/worker.sock \
+  --name gpu-a \
+  --models llama3-8b,coder-32b
 ```
 
-### 2. On the router machine
+Expose that socket to your router machine by adding a listener to `hogman.toml` and running `hogman apply`:
 
-Enable `api.sock` and `dial.sock` in `<state_dir>/developer_api.json` (mode `0600`) and restart `hogman daemon`:
+```toml
+version = 1
+
+[pens.my-pen.listeners.ollama]
+target = "/tmp/hogpool-worker/worker.sock"
+http_identity = true
+allow = ["@router/box"]
+```
+
+```sh
+hogman apply hogman.toml
+```
+
+### 2. Enable Hogman's local developer API on the router machine
+
+Create `~/.hogman/developer_api.json` (mode `0600`) and restart `hogman daemon`:
 
 ```json
 {
@@ -43,13 +54,13 @@ Enable `api.sock` and `dial.sock` in `<state_dir>/developer_api.json` (mode `060
 }
 ```
 
-Start `hogpool`:
+### 3. Start `hogpool` and send requests
 
 ```sh
-python3 router.py --pen my-pen --service ollama --listen 127.0.0.1:18080
+python3 hogpool/router.py --pen my-pen --service ollama --listen 127.0.0.1:18080
 ```
 
-Inspect pool status or send requests:
+Check which workers and models are online, then send a request:
 
 ```sh
 curl http://127.0.0.1:18080/pool/status
@@ -58,7 +69,15 @@ curl -X POST http://127.0.0.1:18080/v1/chat/completions \
   -d '{"model":"coder-32b","stream":false}'
 ```
 
-## Running Unit Tests
+*(Pass `--static-peer <64-hex-peer-id>` if you want to pin workers explicitly without live discovery, or `--allow-relay` to permit relay fallback.)*
+
+## Files
+
+- `router.py` — Local HTTP gateway, worker discovery, health probing, and streaming proxy.
+- `mock_worker.py` — Sample OpenAI/Ollama-compatible worker for local testing (`/health`, `/api/tags`, `/v1/chat/completions`, `/admin/drain`).
+- `tests/test_hogpool.py` — Offline unit tests.
+
+## Running Tests
 
 ```sh
 PYTHONPATH=hogpool python3 -m unittest discover -s hogpool/tests -v

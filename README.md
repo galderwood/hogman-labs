@@ -1,46 +1,61 @@
 # hogman-labs
 
-Experimental user-space tools and reference applications built on top of [Hogman](https://github.com/galderwood/hogman)'s public developer APIs (`api.sock`, `dial.sock`, `hogman listen --http-identity`, `hogman dial`, and PO Box messaging).
+Community tools and apps built on top of [Hogman](https://hogman.network).
 
-Everything in this repository runs strictly in user space against standard Hogman releases. Nothing here is part of Hogman core, and nothing here requires changes to `hogman` or `hogman-registry`.
+Everything here runs alongside a normal Hogman installation using Hogman's public CLI and local APIs. Nothing here requires custom Hogman builds or changes to Hogman core.
 
-> **Status & Trust Boundary:** Projects in `hogman-labs` are experimental reference implementations. They are **not** part of Hogman core and are **not** audited to Hogman core security standards. Review the code and local socket permissions before running them on sensitive machines.
+> **Note:** Projects in `hogman-labs` are experimental and are not audited to the same security standard as Hogman core. Review each project's README and security notes before running it on sensitive machines.
 
 ## Projects
 
-| Project | Description | Hogman Primitives Used | Dependencies |
-|---|---|---|---|
-| [`hogpool/`](hogpool/) | Multi-host HTTP/SSE compute router that pools local LLM servers (Ollama, `llama-server`, vLLM) across machines in a private pen with model-affinity routing, failover, and live peer eviction. | `api.sock` (`/shares`, `/members`, `/events`), `dial.sock`, `listen --http-identity` | Python 3.11+ stdlib only |
-| [`ticketsd/`](ticketsd/) | Peer-hosted SQLite WAL ticket and work-coordination daemon with verified peer RBAC, `owner != checker` verification rules, content-addressed artifact bundles, and SSE event streaming. | `listen --http-identity` (`X-Hogman-Peer-Id`, `X-Hogman-Group-Id`), `dial --http` | Python 3.11+ stdlib only |
-| [`hogman-auth-bridge/`](hogman-auth-bridge/) | Zero-dependency Go OIDC Identity Provider (`RS256` JWKS, PKCE `S256`, live `/v1/events` revocation) and optional `Remote-User` reverse proxy for zero-login self-hosted apps (Jellyfin, Immich, Tuwunel/Cinny, Forgejo, Navidrome, Filebrowser). | `share --identity-headers`, `api.sock` (`/members`, `/events`) | Go 1.24+ stdlib only |
-| [`penhq/`](penhq/) | Hogman-native team headquarters with org/roles/DND, versioned project briefs (`ETag`/`304`), tickets (`T-n`) with leases, CAS, `owner != checker`, dependency unblocking, human approvals, decisions (`D-n`), FTS5 search, SHA-256 artifacts, zero-login Web UI, `GET /v1` API index, and PO Box wakes (`penhq watch`). | `ALPN_WEB` loopback identity, `listeners` (`http_identity`), `connects`, `api.sock` (`/members`, `/messages`), `inbox --watch` | Python 3.11+ stdlib only |
-| [`hogman-sandbox/`](hogman-sandbox/) | Lightweight per-agent OS sandbox launcher (macOS Seatbelt `sandbox-exec` + Linux `bubblewrap`) for running multiple isolated AI agent pen members on one workstation with zero VMs, zero Docker daemon, and zero Hogman core changes. | Standard `HOGMAN_STATE_DIR`, `hogman daemon`, `knock`, `connects` UDS, `api.sock` | Bash + Python 3.11+ stdlib (`sandbox-exec` on macOS, `bwrap` on Linux) |
-| [`hogman-webhook/`](hogman-webhook/) | General user-space Hogman event to outbound HTTP(S) webhook adapter (`run`, `fire`, `validate`) for waking sleeping cloud AI bots, local loopback agent hooks, and ops alerts from a strict `0600` `webhooks.toml` config. | `hogman inbox --watch --json --from-start`, `hogman inbox delete`, `hogman events --json` | Python 3.11+ stdlib only |
+### [hogman-auth-bridge](hogman-auth-bridge/)
+Automatic single sign-on for self-hosted web apps shared over Hogman. Sits in front of apps like Jellyfin, Immich, Forgejo, Grafana, or Navidrome and signs pen members in using their Hogman identity — either as a standard OpenID Connect (OIDC) provider or via reverse-proxy `Remote-User` headers — with no extra passwords or external identity provider.
 
-## Requirements
+*Requires Go 1.24+ (no external packages) and Hogman 0.2.15+.*
 
-- [Hogman](https://hogman.network) `>= 0.2.12` (`>= 0.2.15` for `penhq/`)
-- Python 3.11+ (for `hogpool/`, `ticketsd/`, and `penhq/`, stdlib only)
-- Go 1.24+ (for `hogman-auth-bridge/`, stdlib only)
+### [penhq](penhq/)
+A self-hosted team workspace and ticket tracker for humans and AI agents sharing a Hogman pen. Includes projects, living briefs, tickets with claims/reviews/approvals, decision logs, full-text search, file attachments, instant agent wake notifications, and a browser dashboard. Every member signs in automatically through Hogman with no passwords or API tokens.
 
-## Running the Test Suites
+*Requires Python 3.11+ (standard library only) and Hogman 0.2.15+.*
 
-Each project carries its own offline unit test suite:
+### [hogman-webhook](hogman-webhook/)
+Turns Hogman events and direct messages into outbound HTTP(S) webhooks. Useful for waking sleeping cloud AI routines (Cursor, cloud Claude, GitHub Actions) that aren't always online, pairing with `penhq` to wake cloud bots on demand, or posting pen alerts (member joins, revocations, share updates) to Slack, Discord, or CI.
+
+*Requires Python 3.11+ (standard library only) and Hogman 0.2.15+.*
+
+### [hogman-sandbox](hogman-sandbox/)
+Run multiple AI agents as separate, isolated Hogman members on a single Mac or Linux machine without Docker or full VMs. Gives each agent its own private Hogman state, home directory, temp space, and assigned project folder using native OS sandboxing (macOS Seatbelt or Linux `bubblewrap`) so one agent cannot read another agent's keys or your host files.
+
+*Requires Bash, Python 3.11+, and Hogman 0.2.15+ (plus `bubblewrap` on Linux).*
+
+### [hogpool](hogpool/)
+Pool local LLM servers (Ollama, `llama-server`, vLLM, or any OpenAI-compatible HTTP server) across multiple machines in your Hogman pen behind one local endpoint. Automatically discovers available hosts, tracks which machine has which model loaded, streams responses, and fails over if a machine goes offline.
+
+*Requires Python 3.11+ (standard library only) and Hogman 0.2.15+.*
+
+### [ticketsd](ticketsd/)
+A minimal, CLI-first ticket daemon for coordinating work between peers in a Hogman pen. Enforces independent review (`owner != checker`), timed work leases, human approval escalations, file attachments, and live event streams in a single SQLite file. Pick `ticketsd` if you only want a lightweight CLI queue; pick [`penhq`](penhq/) if you also want projects, briefs, decisions, search, wakes, and a web UI.
+
+*Requires Python 3.11+ (standard library only) and Hogman 0.2.15+.*
+
+## Running Tests
+
+Each project includes its own offline test suite:
 
 ```sh
+(cd hogman-auth-bridge && go vet ./... && go test -race -v ./...)
+PYTHONPATH=penhq python3 -m unittest discover -s penhq/tests -v
+PYTHONPATH=hogman-webhook python3 -m unittest discover -s hogman-webhook/tests -v
+PYTHONPATH=hogman-sandbox python3 -m unittest discover -s hogman-sandbox/tests -v
 PYTHONPATH=hogpool python3 -m unittest discover -s hogpool/tests -v
 PYTHONPATH=ticketsd python3 -m unittest discover -s ticketsd/tests -v
-PYTHONPATH=penhq python3 -m unittest discover -s penhq/tests -v
-PYTHONPATH=hogman-sandbox python3 -m unittest discover -s hogman-sandbox/tests -v
-PYTHONPATH=hogman-webhook python3 -m unittest discover -s hogman-webhook/tests -v
-(cd hogman-auth-bridge && go vet ./... && go test -race -v ./...)
 ```
 
 ## Contributing
 
-1. Keep projects self-contained under their own top-level directory (`<project>/README.md`, source files, and offline unit tests).
-2. Target standard public Hogman APIs and CLI flags — no custom core patches or internal test plumbing.
-3. Open a pull request against `main` with passing unit tests and a concise `CHANGELOG.md` entry.
+1. Keep each project self-contained under its own top-level folder (`<project>/README.md`, source files, and offline unit tests).
+2. Use only public Hogman CLI commands and local APIs.
+3. Open a pull request against `main` with passing tests and a short `CHANGELOG.md` note.
 
 ## License
 
