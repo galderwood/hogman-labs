@@ -379,7 +379,7 @@ func runProxy(args []string) error {
 		cmdArgs = append(cmdArgs, "--pen", ph.Pen)
 	}
 	cmdArgs = append(cmdArgs, "--", ph.Service)
-	return execHogmanConnectStdio(hogmanBin, cmdArgs)
+	return execBinary(hogmanBin, cmdArgs)
 }
 
 // SetupSSHConfig writes ~/.hogman-ssh/ssh_config and updates ~/.ssh/config safely.
@@ -610,18 +610,7 @@ func runDirect(args []string) error {
 	if err != nil {
 		return fmt.Errorf("ssh binary not found in PATH: %w", err)
 	}
-	cmd := exec.Command(sshBin, argv...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			os.Exit(exitErr.ExitCode())
-		}
-		return err
-	}
-	return nil
+	return execBinary(sshBin, argv)
 }
 
 var _ = bytes.Compare
