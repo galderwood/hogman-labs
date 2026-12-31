@@ -69,7 +69,69 @@ button.secondary { background: #2d3548; color: var(--text); }
 """
 
 
-def _page(title: str, caller: CallerIdentity, pen: str, body_html: str) -> bytes:
+LIVE_JS = b"""(function () {
+  var POLL_MS = 5000;
+  var busy = false;
+
+  function mainEl() {
+    return document.querySelector("main");
+  }
+
+  function hasActiveInput(root) {
+    if (!root) return false;
+    var active = document.activeElement;
+    if (active && root.contains(active)) {
+      var tag = active.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        return true;
+      }
+    }
+    var fields = root.querySelectorAll("input, textarea, select");
+    for (var i = 0; i < fields.length; i++) {
+      var f = fields[i];
+      if (f.type === "hidden" || f.type === "submit" || f.type === "button") continue;
+      if (f.value !== f.defaultValue) return true;
+    }
+    return false;
+  }
+
+  async function checkAndRefresh() {
+    var cur = mainEl();
+    if (!cur || busy || document.hidden || hasActiveInput(cur)) return;
+    var curVer = cur.dataset.stateVersion || "";
+    busy = true;
+    try {
+      var resp = await fetch("/v1/state-version", { cache: "no-store", credentials: "same-origin" });
+      if (!resp.ok) return;
+      var data = await resp.json();
+      var nextVer = (data && typeof data.version === "string") ? data.version : "";
+      if (!nextVer || nextVer === curVer) return;
+
+      var pageResp = await fetch(window.location.href, { cache: "no-store", credentials: "same-origin" });
+      if (!pageResp.ok) return;
+      var html = await pageResp.text();
+      var doc = new DOMParser().parseFromString(html, "text/html");
+      var fresh = doc.querySelector("main");
+      var liveMain = mainEl();
+      if (!fresh || !liveMain || hasActiveInput(liveMain)) return;
+      liveMain.replaceChildren.apply(liveMain, Array.from(fresh.childNodes));
+      liveMain.dataset.stateVersion = fresh.dataset.stateVersion || nextVer;
+    } catch (_err) {
+      // Transient offline / laptop-sleep hiccup; retry on next poll tick.
+    } finally {
+      busy = false;
+    }
+  }
+
+  window.setInterval(checkAndRefresh, POLL_MS);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) checkAndRefresh();
+  });
+})();
+"""
+
+
+def _page(title: str, caller: CallerIdentity, pen: str, body_html: str, *, state_version: str = "") -> bytes:
     html = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -77,6 +139,7 @@ def _page(title: str, caller: CallerIdentity, pen: str, body_html: str) -> bytes
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape(title)} — Pen HQ</title>
 <style>{_CSS}</style>
+<script src="/ui/live.js" defer></script>
 </head>
 <body>
 <header>
@@ -88,7 +151,7 @@ def _page(title: str, caller: CallerIdentity, pen: str, body_html: str) -> bytes
   </nav>
   <div class="who">Signed in via Hogman as <strong>@{escape(caller.handle)}</strong> ({escape(caller.device_name)})</div>
 </header>
-<main>{body_html}</main>
+<main data-state-version="{escape(state_version)}">{body_html}</main>
 </body>
 </html>"""
     return html.encode("utf-8")
@@ -123,6 +186,7 @@ def render_dashboard(
     projects: list[dict[str, Any]],
     open_tickets: list[dict[str, Any]],
     recent_wakes: list[dict[str, Any]],
+    state_version: str = "",
 ) -> bytes:
     human_tickets = [t for t in open_tickets if t["status"] == "blocked_human"]
     parts: list[str] = ["<h1>Pen HQ Dashboard</h1>"]
@@ -202,10 +266,12 @@ def render_dashboard(
             f"<tbody>{''.join(wrows)}</tbody></table>"
         )
 
-    return _page("Dashboard", caller, pen, "\n".join(parts))
+    return _page("Dashboard", caller, pen, "\n".join(parts), state_version=state_version)
 
 
-def render_org(*, caller: CallerIdentity, pen: str, members: list[dict[str, Any]]) -> bytes:
+def render_org(
+    *, caller: CallerIdentity, pen: str, members: list[dict[str, Any]], state_version: str = ""
+) -> bytes:
     rows = []
     for m in members:
         devs = (
@@ -231,10 +297,12 @@ def render_org(*, caller: CallerIdentity, pen: str, members: list[dict[str, Any]
         "<th>Capabilities</th><th>Hogman Devices</th><th>Status</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
     )
-    return _page("Team & Org", caller, pen, body)
+    return _page("Team & Org", caller, pen, body, state_version=state_version)
 
 
-def render_project(*, caller: CallerIdentity, pen: str, brief: dict[str, Any]) -> bytes:
+def render_project(
+    *, caller: CallerIdentity, pen: str, brief: dict[str, Any], state_version: str = ""
+) -> bytes:
     p = brief["project"]
     parts = [
         f'<h1>{escape(p["name"])} <span class="meta">({escape(p["slug"])}, brief v{p["brief_version"]})</span></h1>',
@@ -279,10 +347,17 @@ def render_project(*, caller: CallerIdentity, pen: str, brief: dict[str, Any]) -
                 f'<div class="card"><div class="meta">#{e["seq"]} [{escape(e["kind"])}] by @{escape(e["author"])} '
                 f"at {escape(e['created_at'])}{t_link}</div><pre>{escape(e['body_md'])}</pre></div>"
             )
-    return _page(p["name"], caller, pen, "\n".join(parts))
+    return _page(p["name"], caller, pen, "\n".join(parts), state_version=state_version)
 
 
-def render_ticket(*, caller: CallerIdentity, caller_is_human: bool, pen: str, ticket: dict[str, Any]) -> bytes:
+def render_ticket(
+    *,
+    caller: CallerIdentity,
+    caller_is_human: bool,
+    pen: str,
+    ticket: dict[str, Any],
+    state_version: str = "",
+) -> bytes:
     parts = [
         f"<h1>{escape(ticket['ref'])}: {escape(ticket['title'])}</h1>",
         f"<div>{_status_badge(ticket['status'])}{_prio_badge(ticket['priority'])}"
@@ -316,10 +391,17 @@ def render_ticket(*, caller: CallerIdentity, caller_is_human: bool, pen: str, ti
             f'<div class="card"><div class="meta">#{ev["seq"]} <strong>{escape(ev["event_type"])}</strong> '
             f"by @{escape(ev['actor'])} at {escape(ev['created_at'])}</div>{body}</div>"
         )
-    return _page(ticket["ref"], caller, pen, "\n".join(parts))
+    return _page(ticket["ref"], caller, pen, "\n".join(parts), state_version=state_version)
 
 
-def render_search(*, caller: CallerIdentity, pen: str, query: str, results: list[dict[str, Any]]) -> bytes:
+def render_search(
+    *,
+    caller: CallerIdentity,
+    pen: str,
+    query: str,
+    results: list[dict[str, Any]],
+    state_version: str = "",
+) -> bytes:
     parts = [
         "<h1>Search Pen HQ</h1>",
         f'<form class="inline" method="get" action="/search">'
@@ -342,4 +424,4 @@ def render_search(*, caller: CallerIdentity, pen: str, query: str, results: list
                     f'<div class="meta">Project: {escape(r["project_slug"])}</div>'
                     f'<div class="meta">{escape(r.get("snippet") or "")}</div></div>'
                 )
-    return _page("Search", caller, pen, "\n".join(parts))
+    return _page("Search", caller, pen, "\n".join(parts), state_version=state_version)

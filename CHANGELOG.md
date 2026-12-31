@@ -5,6 +5,7 @@ All notable changes to `hogman-labs` are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- `penhq/`: added `GET /v1/state-version` and same-origin `/ui/live.js` so open Web UI pages automatically refresh `<main>` in place every 5s (and on tab focus) whenever tickets, approvals, logs, decisions, or wakes change, without interrupting active form inputs or weakening the `default-src 'self'` CSP.
 - `hogman-webhook/` & `penhq/`: `resolve_hogman_bin` now honors the `HOGMAN_BIN` environment variable before falling back to `PATH` so generated OS service units (`D-129` `[services.<name>]`) work cleanly under restricted `launchd`/`systemd` environments without editing `PATH`.
 - Rewrote root and all project READMEs (`README.md`, `hogman-auth-bridge/`, `penhq/`, `hogman-webhook/`, `hogman-sandbox/`, `hogpool/`, `ticketsd/`) for third-party readers, replaced cramped multi-column tables with scannable project sections, and updated quickstart examples for Hogman `0.2.15` (`hogman share`, `hogman.toml` + `hogman apply`, `hogman connect`).
 

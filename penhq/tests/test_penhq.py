@@ -824,6 +824,47 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         self.assertEqual(ver_resp["previous_status"], "in_review")
         self.assertEqual(ver_resp["verdict"], "reject")
 
+        # Live UI auto-refresh: /ui/live.js, data-state-version, and /v1/state-version advances on mutations
+        st, hdrs, js_body = hog.request("GET", "/ui/live.js", headers={"X-Hogman-Peer-Id": DEV_PEER})
+        self.assertEqual(st, 200)
+        self.assertIn("application/javascript", hdrs.get("content-type", ""))
+        self.assertIn(b"/v1/state-version", js_body)
+
+        st, _, v1_raw = hog.request("GET", "/v1/state-version", headers={"X-Hogman-Peer-Id": DEV_PEER})
+        self.assertEqual(st, 200)
+        ver1 = json.loads(v1_raw)["version"]
+        self.assertTrue(ver1)
+
+        st, _, dash_raw = hog.request("GET", "/", headers={"X-Hogman-Peer-Id": DEV_PEER})
+        self.assertEqual(st, 200)
+        self.assertIn(f'data-state-version="{ver1}"'.encode("utf-8"), dash_raw)
+        self.assertIn(b'<script src="/ui/live.js" defer></script>', dash_raw)
+
+        # Mutating log or canceling a ticket advances /v1/state-version
+        st, _, _ = hog.request(
+            "POST",
+            "/v1/projects/api/log",
+            json_body={"body_md": "Live refresh trigger", "kind": "note"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 201)
+        st, _, v2_raw = hog.request("GET", "/v1/state-version", headers={"X-Hogman-Peer-Id": DEV_PEER})
+        self.assertEqual(st, 200)
+        ver2 = json.loads(v2_raw)["version"]
+        self.assertNotEqual(ver1, ver2)
+
+        st, _, _ = hog.request(
+            "POST",
+            "/v1/tickets/T-2/cancel",
+            json_body={"reason": "Done testing"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 200)
+        st, _, v3_raw = hog.request("GET", "/v1/state-version", headers={"X-Hogman-Peer-Id": DEV_PEER})
+        self.assertEqual(st, 200)
+        ver3 = json.loads(v3_raw)["version"]
+        self.assertNotEqual(ver2, ver3)
+
 
 class TestHogmanWakeWatcher(unittest.TestCase):
     def test_pinned_sender_disjoint_ownership_and_subprocess_delete_after_exec(self) -> None:
