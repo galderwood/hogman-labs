@@ -37,12 +37,16 @@ const (
 	keepaliveMaxMissed   = 3
 	forwardDialTimeout   = 5 * time.Second
 	defaultKillGraceTime = 3 * time.Second
+	defaultPTYDrainIdle  = 1 * time.Second
+	defaultPTYDrainMax   = 30 * time.Second
 )
 
 // ServerOptions lets tests override timing parameters cleanly without changing production defaults.
 type ServerOptions struct {
 	KillGrace         time.Duration
 	KeepaliveInterval time.Duration
+	PTYDrainIdle      time.Duration
+	PTYDrainMax       time.Duration
 	NowFn             func() time.Time
 	NonceCache        *NonceCache
 }
@@ -72,6 +76,12 @@ func NewSSHServer(cfg *Config, opts ServerOptions) (*SSHServer, error) {
 	}
 	if opts.KeepaliveInterval <= 0 {
 		opts.KeepaliveInterval = keepaliveInterval
+	}
+	if opts.PTYDrainIdle <= 0 {
+		opts.PTYDrainIdle = defaultPTYDrainIdle
+	}
+	if opts.PTYDrainMax <= 0 {
+		opts.PTYDrainMax = defaultPTYDrainMax
 	}
 	if opts.NowFn == nil {
 		opts.NowFn = time.Now
@@ -798,10 +808,32 @@ func (s *SSHServer) runShellOrExec(
 		}()
 
 		childPID := cmd.Process.Pid
+		var lastProgress atomic.Int64
+		lastProgress.Store(time.Now().UnixNano())
 		outDone := make(chan struct{})
 		go func() {
 			defer close(outDone)
-			_, _ = io.Copy(ch, ptmx)
+			buf := make([]byte, 8*1024)
+			for {
+				n, rErr := ptmx.Read(buf)
+				if n > 0 {
+					lastProgress.Store(time.Now().UnixNano())
+					written := 0
+					for written < n {
+						w, wErr := ch.Write(buf[written:n])
+						if w > 0 {
+							written += w
+							lastProgress.Store(time.Now().UnixNano())
+						}
+						if wErr != nil {
+							return
+						}
+					}
+				}
+				if rErr != nil {
+					return
+				}
+			}
 		}()
 		go func() {
 			_, _ = io.Copy(ptmx, ch)
@@ -830,13 +862,27 @@ func (s *SSHServer) runShellOrExec(
 		if ctx.Err() != nil && killed.CompareAndSwap(false, true) {
 			killSessionProcesses(childPID, true, ptmx, s.opts.KillGrace)
 		}
-		// On clean exit, allow trailing PTY output up to 100ms to drain; on cancel, close immediately.
+		// Idle-based PTY output drain on clean exit (never truncate active output on a fixed
+		// short timer, while still bounding an idle background child holding the slave PTY open).
 		if ctx.Err() == nil {
-			select {
-			case <-outDone:
-			case <-ctx.Done():
-			case <-time.After(100 * time.Millisecond):
+			drainStart := time.Now()
+			lastProgress.Store(drainStart.UnixNano())
+			tick := time.NewTicker(25 * time.Millisecond)
+			for draining := true; draining; {
+				select {
+				case <-outDone:
+					draining = false
+				case <-ctx.Done():
+					draining = false
+				case now := <-tick.C:
+					if now.Sub(drainStart) >= s.opts.PTYDrainMax {
+						draining = false
+					} else if now.Sub(time.Unix(0, lastProgress.Load())) >= s.opts.PTYDrainIdle {
+						draining = false
+					}
+				}
 			}
+			tick.Stop()
 		}
 		_ = ptmx.Close()
 		<-outDone

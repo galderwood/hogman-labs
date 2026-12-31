@@ -1129,3 +1129,77 @@ func TestClientSetupProxyAndDirect(t *testing.T) {
 		t.Fatalf("managed block still present after uninstall:\n%s", string(afterUninstall))
 	}
 }
+
+// TestPTYCleanExitDrainsLargeOutputUnderSlowClient verifies that a PTY command emitting
+// ~1 MiB and exiting immediately never has its trailing output silently truncated when the
+// SSH client reads slowly (well past PTYDrainIdle).
+func TestPTYCleanExitDrainsLargeOutputUnderSlowClient(t *testing.T) {
+	// Use a short PTYDrainIdle (250ms) so the slow client (~900ms total) proves the idle timer
+	// genuinely resets on read/write progress rather than firing on total elapsed time.
+	_, sockPath, key, hostPub, _ := startTestServer(t, "", ServerOptions{
+		KillGrace:         400 * time.Millisecond,
+		KeepaliveInterval: 10 * time.Second,
+		PTYDrainIdle:      250 * time.Millisecond,
+		PTYDrainMax:       15 * time.Second,
+	})
+
+	id := makeIdentity(testGroupA, "home-server", testPeer1, strPtr(testMember1), strPtr("alice"), strPtr("laptop"), time.Now().Unix())
+	cli, _, err := dialSSHWithPreamble(t, sockPath, key, id, "alice", hostPub, nil)
+	if err != nil {
+		t.Fatalf("dialSSHWithPreamble: %v", err)
+	}
+	defer cli.Close()
+
+	sess, err := cli.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+	if err := sess.RequestPty("xterm-256color", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatalf("RequestPty: %v", err)
+	}
+
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Emit exactly 1,048,576 'A' bytes (16,384 lines x 64 'A's) plus an unmistakable tail marker
+	// and exit immediately. Using raw stty -opost avoids \n -> \r\n expansion ambiguity.
+	const targetPayloadBytes = 1024 * 1024
+	const tailMarker = "HOGMAN_END_TAIL_MARKER_1MIB"
+	remoteCmd := fmt.Sprintf("stty -opost -echo; head -c %d /dev/zero | tr '\\0' 'A'; printf '%s'", targetPayloadBytes, tailMarker)
+	if err := sess.Start(remoteCmd); err != nil {
+		t.Fatalf("sess.Start: %v", err)
+	}
+
+	// Read slowly (16 KiB chunks with 15ms sleep -> ~960ms total, ~4x PTYDrainIdle)
+	var received bytes.Buffer
+	chunk := make([]byte, 16*1024)
+	for {
+		n, rErr := stdout.Read(chunk)
+		if n > 0 {
+			received.Write(chunk[:n])
+			time.Sleep(15 * time.Millisecond)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			t.Fatalf("stdout.Read error: %v", rErr)
+		}
+	}
+	if err := sess.Wait(); err != nil {
+		t.Fatalf("sess.Wait failed: %v", err)
+	}
+
+	got := received.String()
+	want := strings.Repeat("A", targetPayloadBytes) + tailMarker
+	if got != want {
+		tail := got
+		if len(tail) > 80 {
+			tail = tail[len(tail)-80:]
+		}
+		t.Fatalf("PTY output mismatch/truncated under slow client: got len=%d want len=%d (suffix=%q)", len(got), len(want), tail)
+	}
+}
