@@ -24,7 +24,7 @@ Turns Hogman events and direct messages into outbound HTTP(S) webhooks. Useful f
 *Requires Python 3.11+ (standard library only) and Hogman 0.2.15+.*
 
 ### [hogman-sandbox](hogman-sandbox/)
-Run multiple AI agents as separate, isolated Hogman members on a single Mac or Linux machine without Docker or full VMs. Gives each agent its own private Hogman state, home directory, temp space, and assigned project folder using native OS sandboxing (macOS Seatbelt or Linux `bubblewrap`) so one agent cannot read another agent's keys or your host files.
+Run multiple AI agents as separate Hogman members on a single Mac or Linux machine without Docker or full VMs. Gives each agent its own Hogman state, home directory, temp space, and assigned project folder using lightweight OS sandboxing (macOS Seatbelt or Linux `bubblewrap`).
 
 *Requires Bash, Python 3.11+, and Hogman 0.2.15+ (plus `bubblewrap` on Linux).*
 
