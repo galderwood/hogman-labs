@@ -47,7 +47,7 @@ jobs:
           while IFS= read -r path; do
             case "$path" in
               *.md|LICENSE|.gitignore) ;;
-              hogpool/*|ticketsd/*) run_python="true" ;;
+              hogpool/*|ticketsd/*|penhq/*|hogman-sandbox/*|hogman-webhook/*) run_python="true" ;;
               hogman-auth-bridge/*) run_go="true" ;;
               *) run_python="true"; run_go="true"; break ;;
             esac
@@ -71,13 +71,25 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Byte-compile Python sources
         run: |
-          python3 -m compileall -q hogpool ticketsd
+          python3 -m compileall -q hogpool ticketsd penhq hogman-sandbox hogman-webhook
       - name: Run hogpool unit tests
         run: |
           PYTHONPATH=hogpool python3 -W error::RuntimeWarning -m unittest discover -s hogpool/tests -v
       - name: Run ticketsd unit tests
         run: |
           PYTHONPATH=ticketsd python3 -W error::RuntimeWarning -m unittest discover -s ticketsd/tests -v
+      - name: Run penhq unit tests and offline smoke
+        run: |
+          PYTHONPATH=penhq python3 -W error::RuntimeWarning -m unittest discover -s penhq/tests -v
+          PYTHONPATH=penhq python3 penhq/scripts/wetworks_smoke.py
+      - name: Run hogman-sandbox unit tests
+        run: |
+          bash -n hogman-sandbox/hogman-sandbox
+          PYTHONPATH=hogman-sandbox python3 -W error -m unittest discover -s hogman-sandbox/tests -v
+      - name: Run hogman-webhook unit tests
+        run: |
+          bash -n hogman-webhook/hogman-webhook
+          PYTHONPATH=hogman-webhook python3 -W error -m unittest discover -s hogman-webhook/tests -v
 
   go-tests:
     name: go-tests
