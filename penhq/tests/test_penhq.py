@@ -429,6 +429,7 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
             hogman_socket=self.hogman_sock,
             local_socket=self.local_sock,
             listen_tcp=("127.0.0.1", 0),
+            trust_loopback_identity_headers=True,
         )
         self.bound = self.runner.start()
         self.tcp_url = f"http://{self.bound['tcp']}"
@@ -441,6 +442,14 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_identity_security_boundaries_dual_socket_and_xss_csrf(self) -> None:
+        # 0. Loopback TCP --listen MUST fail closed without explicit opt-in and reject 'localhost' / non-loopback!
+        with self.assertRaises(ValueError):
+            PenHQServerRunner(self.app, listen_tcp=("127.0.0.1", 0))
+        with self.assertRaises(ValueError):
+            PenHQServerRunner(self.app, listen_tcp=("localhost", 0), trust_loopback_identity_headers=True)
+        with self.assertRaises(ValueError):
+            PenHQServerRunner(self.app, listen_tcp=("0.0.0.0", 0), trust_loopback_identity_headers=True)
+
         hog = PenHQClient(socket_path=self.hogman_sock)
         loc = PenHQClient(socket_path=self.local_sock)
 

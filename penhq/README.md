@@ -34,13 +34,24 @@ PYTHONPATH=. python3 scripts/wetworks_smoke.py
 Write `0600 ~/.hogman/developer_api.json` (see `examples/developer_api.json`) scoping `allowed_pens` strictly to your pen, then restart `hogman daemon`.
 
 ### 2. Start `penhq-server`
+For agent API traffic (strict `0600` UDS isolation, zero loopback TCP exposure):
 ```bash
 PYTHONPATH=. python3 -m penhq.server \
   --pen lab \
   --data-dir /var/lib/penhq \
-  --listen 127.0.0.1:8890 \
   --hogman-socket /run/penhq/hq-hogman.sock \
   --local-socket /run/penhq/hq-local.sock \
+  --owner alice
+```
+If you also expose the browser Web UI via Hogman `ALPN_WEB` (which currently requires an `http://127.0.0.1:<port>` share target), pass `--listen 127.0.0.1:8890 --trust-loopback-identity-headers` **only on a dedicated isolated container/host with no untrusted or co-located agent processes**:
+```bash
+PYTHONPATH=. python3 -m penhq.server \
+  --pen lab \
+  --data-dir /var/lib/penhq \
+  --hogman-socket /run/penhq/hq-hogman.sock \
+  --local-socket /run/penhq/hq-local.sock \
+  --listen 127.0.0.1:8890 \
+  --trust-loopback-identity-headers \
   --owner alice
 ```
 *(In offline or sealed-hostd wetworks without `api.sock`, pass `--api-sock none --peers-file peers.json`.)*
@@ -51,7 +62,7 @@ Apply the declarative 11-field manifest on the HQ host (pass `--yes` in non-inte
 hogman apply examples/hogman.toml
 ```
 - **Browser / Web UI (`ALPN_WEB`):** `[pens.lab.shares.penhq-web]` forwards `https://penhq-web--lab.p.hogpen.network/` to `http://127.0.0.1:8890` with automatic loopback identity headers (`X-Hogman-Peer-Id`, `X-Hogman-Handle`, `X-Hogman-Member-Id`; uses a distinct slug from `[pens.lab.listeners.penhq]` because shares and listeners share one slug namespace).
-  > **Host trust boundary:** Loopback TCP (`127.0.0.1:8890`) is suitable on single-user or dedicated container hosts; on shared multi-user Linux/macOS hosts, any local user can connect to loopback TCP, so prefer `--hogman-socket` (`0600` UDS inside a `0700` dir) for agent traffic and isolate the HQ host appropriately.
+  > **Host trust boundary:** Loopback TCP (`--listen 127.0.0.1:8890`) is **rejected by default** unless you explicitly pass `--trust-loopback-identity-headers` (and rejects resolver-dependent `localhost`). Any local process on the same host — including same-UID tools or co-located AI agents — can connect to loopback TCP and forge `X-Hogman-*` headers (bypassing `owner != checker` and `human_approval` checks). Prefer `--hogman-socket` (`0600` UDS inside a `0700` dir) wherever possible, and enable `--listen` only inside a dedicated isolated host or container running solely Pen HQ + Hogman.
 - **Peer-to-peer `ALPN_STREAM` service:** `[pens.lab.listeners.penhq]` binds `target = "/run/penhq/hq-hogman.sock"` with `http_identity = true`, `direct_only = false`, and an explicit `allow` list. On each agent host/container, add a `[pens.lab.connects.penhq]` entry (`service = "penhq"`, `bind = "/run/egress/penhq.sock"` or `"127.0.0.1:18890"` on Windows — HTTP framing and relay policy are auto-detected from `SignedHostShares` and the host is TOFU-pinned) and run `hogman apply`, then point `PENHQ_SOCKET=/run/egress/penhq.sock` (or `PENHQ_URL=http://127.0.0.1:18890`).
 
 ### 4. Bootstrap org & project via the UID-verified local socket

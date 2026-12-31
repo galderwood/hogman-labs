@@ -1,10 +1,14 @@
 """Dual-socket / loopback HTTP server for Pen HQ (pure Python stdlib).
 
 Security & Transport Model:
-- `--hogman-socket` (0600 UDS in 0700 dir) and/or `--listen 127.0.0.1:PORT`:
-  Strictly requires verified `X-Hogman-Peer-Id` injected by Hogman `ALPN_WEB` (automatic on loopback)
-  or `hogman listen` (`http_identity = true`). Rejects missing/duplicate/invalid headers (401) and
-  unknown/revoked pen peers (403).
+- `--hogman-socket` (0600 UDS in 0700 dir — RECOMMENDED):
+  Strictly requires verified `X-Hogman-Peer-Id` injected by Hogman `ALPN_STREAM` (`http_identity = true`).
+  Rejects missing/duplicate/invalid headers (401) and unknown/revoked pen peers (403).
+- `--listen 127.0.0.1:PORT` / `[::1]:PORT` (ONLY with explicit `--trust-loopback-identity-headers`):
+  Fails closed unless `--trust-loopback-identity-headers` is explicitly passed, because any local
+  process on the same host (including same-UID tools or co-located agents) can connect to loopback
+  TCP and forge `X-Hogman-*` headers. Use strictly on dedicated isolated hosts/containers when
+  fronting the browser Web UI via Hogman `ALPN_WEB`. Rejects resolver-dependent `localhost`.
 - `--local-socket` (0600 UDS in 0700 dir):
   Verifies `getpeereid` / `SO_PEERCRED` UID == server UID, unconditionally IGNORES all
   `X-Hogman-*` headers, and authenticates as host local admin (zero bearer tokens).
@@ -1072,13 +1076,26 @@ class PenHQServerRunner:
         hogman_socket: Path | None = None,
         local_socket: Path | None = None,
         listen_tcp: tuple[str, int] | None = None,
+        trust_loopback_identity_headers: bool = False,
     ) -> None:
         if hogman_socket is None and local_socket is None and listen_tcp is None:
             raise ValueError("Configure at least one of hogman_socket, local_socket, or listen_tcp")
+        if listen_tcp is not None:
+            if not trust_loopback_identity_headers:
+                raise ValueError(
+                    "Refusing --listen loopback TCP without explicit --trust-loopback-identity-headers: "
+                    "any local process on this host can forge X-Hogman-* headers over loopback TCP. "
+                    "Prefer --hogman-socket (0600 UDS) or pass --trust-loopback-identity-headers only on a "
+                    "dedicated isolated host/container."
+                )
+            host, _port = listen_tcp
+            if host not in ("127.0.0.1", "::1"):
+                raise ValueError(f"Refusing non-literal or non-loopback bind {host!r}; use 127.0.0.1 or ::1 only")
         self.app = app
         self.hogman_socket = hogman_socket
         self.local_socket = local_socket
         self.listen_tcp = listen_tcp
+        self.trust_loopback_identity_headers = trust_loopback_identity_headers
         self._servers: list[tuple[HTTPServer, Path | None]] = []
         self._threads: list[threading.Thread] = []
 
@@ -1109,8 +1126,17 @@ class PenHQServerRunner:
 
         if self.listen_tcp is not None:
             host, port = self.listen_tcp
-            if host not in ("127.0.0.1", "::1", "localhost"):
-                raise ValueError(f"Refusing non-loopback bind {host!r}; front Pen HQ with Hogman instead")
+            if not self.trust_loopback_identity_headers:
+                raise ValueError("Refusing loopback TCP listener without trust_loopback_identity_headers=True")
+            if host not in ("127.0.0.1", "::1"):
+                raise ValueError(f"Refusing non-literal or non-loopback bind {host!r}; use 127.0.0.1 or ::1 only")
+            logger.warning(
+                "SECURITY WARNING: --listen %s:%s trusts X-Hogman-* identity headers over loopback TCP. "
+                "Any local process on this host (including same-UID tools/agents) can forge peer/owner "
+                "identity headers. Run --listen strictly inside a dedicated isolated host/container.",
+                host,
+                port,
+            )
             srv = _ThreadingTCPHTTPServer((host, port), _make_handler(self.app, listener_mode="hogman"))
             self._servers.append((srv, None))
             info["tcp"] = f"{srv.server_address[0]}:{srv.server_address[1]}"
@@ -1160,12 +1186,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--hogman-socket",
         default=None,
-        help="Private 0600 Unix socket for `hogman listen --http-identity`.",
+        help="Private 0600 Unix socket for Hogman ALPN_STREAM (`http_identity = true`, recommended).",
     )
     parser.add_argument(
         "--listen",
         default=None,
-        help="Loopback host:port (e.g. 127.0.0.1:8890) fronted by `hogman share --identity-headers`.",
+        help="Loopback IP literal host:port (127.0.0.1:PORT or [::1]:PORT only) for Hogman ALPN_WEB; "
+        "requires --trust-loopback-identity-headers.",
+    )
+    parser.add_argument(
+        "--trust-loopback-identity-headers",
+        action="store_true",
+        help="Explicit opt-in acknowledging that any local process on this host can forge X-Hogman-* "
+        "headers on --listen loopback TCP (use only on a dedicated isolated host/container).",
     )
     parser.add_argument(
         "--local-socket",
@@ -1228,6 +1261,7 @@ def main(argv: list[str] | None = None) -> int:
         hogman_socket=Path(args.hogman_socket) if args.hogman_socket else None,
         local_socket=Path(args.local_socket) if args.local_socket else None,
         listen_tcp=_parse_host_port(args.listen) if args.listen else None,
+        trust_loopback_identity_headers=bool(args.trust_loopback_identity_headers),
     )
 
     stop_event = threading.Event()
