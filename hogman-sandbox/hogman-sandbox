@@ -53,6 +53,70 @@ if (st.st_mode & 0o077) != 0:
 ' "$path"
 }
 
+verify_private_file() {
+  local path="$1"
+  python3 -c '
+import os, stat, sys
+p = sys.argv[1]
+st = os.lstat(p)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.exit(f"refusing symlink or non-regular file: {p}")
+if st.st_uid != os.getuid():
+    sys.exit(f"refusing file owned by uid {st.st_uid}: {p}")
+if (st.st_mode & 0o077) != 0:
+    sys.exit(f"refusing group/world-accessible file ({oct(st.st_mode & 0o777)}): {p}")
+' "$path"
+}
+
+validate_workspace() {
+  local ws="$1"
+  local home="$2"
+  local base="$3"
+  local root="$4"
+  python3 -c '
+import sys
+from pathlib import Path
+
+ws = Path(sys.argv[1])
+home = Path(sys.argv[2])
+base = Path(sys.argv[3])
+root = Path(sys.argv[4])
+
+def is_same_or_under(path: Path, ancestor: Path) -> bool:
+    try:
+        path.relative_to(ancestor)
+        return True
+    except ValueError:
+        return False
+
+if not ws.is_dir():
+    sys.exit(f"workspace is not a directory: {ws}")
+if is_same_or_under(home, ws):
+    sys.exit(f"refusing workspace equal to or enclosing host HOME: {ws}")
+if is_same_or_under(base, ws):
+    sys.exit(f"refusing workspace equal to or enclosing SANDBOX_BASE: {ws}")
+if is_same_or_under(ws, base) and not is_same_or_under(ws, root / "ws"):
+    sys.exit(f"refusing workspace inside SANDBOX_BASE outside {root / '\''ws'\''}: {ws}")
+
+forbidden_exact = {
+    Path("/tmp"),
+    Path("/private/tmp"),
+    Path("/var/folders"),
+    Path("/private/var/folders"),
+    Path("/etc"),
+    Path("/private/etc"),
+    Path("/Users/Shared"),
+    Path("/Library/Keychains"),
+}
+if ws in forbidden_exact:
+    sys.exit(f"refusing sensitive system directory as workspace: {ws}")
+
+for sensitive in (home / ".hogman", home / ".ssh", home / "Library" / "Keychains"):
+    if is_same_or_under(ws, sensitive):
+        sys.exit(f"refusing sensitive host directory as workspace: {ws}")
+' "$ws" "$home" "$base" "$root"
+}
+
 check_sun_path_len() {
   local st_dir="$1"
   local probe="${st_dir}/api/.s-12345678/s"
@@ -66,21 +130,24 @@ emit_macos_sbpl() {
 (version 1)
 (allow default)
 
-;; 1. Filesystem: default-deny all writes and all reads in host $HOME / Keychains / Shared / /tmp / /var/folders.
+;; 1. Filesystem: default-deny all writes and all reads in host $HOME / SANDBOX_BASE / Keychains / Shared / /tmp / /var/folders.
 ;;    Pair (deny file-read* ...) with (allow file-read* ...) so Seatbelt last-match-wins applies cleanly
 ;;    (mixing file-read-data with file-read* breaks Hogman's O_NOFOLLOW state-dir validation).
+;;    Never grant read or write to AGENT_ROOT itself (keeps .workspace and .seatbelt.sb immutable from inside the sandbox).
 (deny file-write*)
 (deny file-read*
     (subpath (param "HOME_DIR"))
+    (subpath (param "SANDBOX_BASE"))
     (subpath "/Library/Keychains")
     (subpath "/Users/Shared")
     (subpath "/private/tmp")
     (subpath "/private/var/folders"))
 
-;; Metadata-only stat on exact ancestor literals (no directory listing of HOME_DIR or SANDBOX_BASE)
+;; Metadata-only stat on exact ancestor literals (no directory listing of HOME_DIR, SANDBOX_BASE, or AGENT_ROOT)
 (allow file-read-metadata
     (literal (param "HOME_DIR"))
     (literal (param "SANDBOX_BASE"))
+    (literal (param "AGENT_ROOT"))
     (literal (param "HOGMAN_BIN_DIR"))
     (literal "/private")
     (literal "/private/tmp")
@@ -91,10 +158,20 @@ emit_macos_sbpl() {
 ;; Allow read/exec strictly on the exact hogman binary literal
 (allow file-read* process-exec (literal (param "HOGMAN_BIN")))
 
-;; Full read/write strictly inside this agent's isolated root and assigned workspace
+;; Full read/write strictly inside this agent's 4 isolated leaf subdirs and assigned workspace
 (allow file-read* file-write*
-    (subpath (param "AGENT_ROOT"))
+    (subpath (param "AGENT_HOME"))
+    (subpath (param "AGENT_STATE"))
+    (subpath (param "AGENT_RUN"))
+    (subpath (param "AGENT_TMP"))
     (subpath (param "WORKSPACE")))
+
+;; Prevent unlinking/removing the 4 leaf mountpoint directories themselves
+(deny file-write-unlink
+    (literal (param "AGENT_HOME"))
+    (literal (param "AGENT_STATE"))
+    (literal (param "AGENT_RUN"))
+    (literal (param "AGENT_TMP")))
 
 ;; Standard device nodes
 (allow file-read* file-write*
@@ -135,12 +212,14 @@ emit_macos_sbpl() {
     (global-name-prefix "com.apple.coreservices.appleevents")
     (global-name-prefix "com.apple.security."))
 
-;; 3. Unix domain sockets scoped strictly to AGENT_ROOT + system resolver/syslog
+;; 3. Unix domain sockets scoped strictly to AGENT_STATE / AGENT_RUN / AGENT_TMP + system resolver/syslog
 (deny network-outbound (local unix-socket))
 (deny network-inbound (local unix-socket))
 (deny network-bind (local unix-socket))
 (allow network-outbound network-inbound network-bind
-    (local unix-socket (subpath (param "AGENT_ROOT"))))
+    (local unix-socket (subpath (param "AGENT_STATE")))
+    (local unix-socket (subpath (param "AGENT_RUN")))
+    (local unix-socket (subpath (param "AGENT_TMP"))))
 (allow network-outbound
     (local unix-socket (literal "/private/var/run/mDNSResponder"))
     (local unix-socket (literal "/private/var/run/syslog")))
@@ -168,13 +247,17 @@ exec_sandboxed() {
 
   verify_private_dir "$base_dir"
   verify_private_dir "$agent_root"
+  verify_private_dir "$agent_root/h"
   verify_private_dir "$agent_root/st"
+  verify_private_dir "$agent_root/run"
+  verify_private_dir "$agent_root/t"
 
   local real_home real_base real_root real_ws real_hog hog_dir
   real_home="$(resolve_abs "$HOME")"
   real_base="$(resolve_abs "$base_dir")"
   real_root="$(resolve_abs "$agent_root")"
   real_ws="$(resolve_abs "$workspace")"
+  validate_workspace "$real_ws" "$real_home" "$real_base" "$real_root"
   real_hog="$(resolve_abs "$HOGMAN_BIN")"
   [ -x "$real_hog" ] || die "hogman binary is not executable: $real_hog"
   hog_dir="$(dirname "$real_hog")"
@@ -183,6 +266,7 @@ exec_sandboxed() {
   case "$(uname -s)" in
     Darwin)
       local prof="$real_root/.seatbelt.sb"
+      [ ! -L "$prof" ] || die "refusing symlink profile: $prof"
       write_macos_profile "$prof"
       cd "$real_ws"
       exec env -i \
@@ -190,11 +274,16 @@ exec_sandboxed() {
         HOME="$real_root/h" \
         TMPDIR="$real_root/t" \
         HOGMAN_STATE_DIR="$real_root/st" \
+        HOGMAN_NO_SERVICE="1" \
         LANG="${LANG:-en_US.UTF-8}" \
         /usr/bin/sandbox-exec -f "$prof" \
           -D "HOME_DIR=$real_home" \
           -D "SANDBOX_BASE=$real_base" \
           -D "AGENT_ROOT=$real_root" \
+          -D "AGENT_HOME=$real_root/h" \
+          -D "AGENT_STATE=$real_root/st" \
+          -D "AGENT_RUN=$real_root/run" \
+          -D "AGENT_TMP=$real_root/t" \
           -D "WORKSPACE=$real_ws" \
           -D "HOGMAN_BIN=$real_hog" \
           -D "HOGMAN_BIN_DIR=$hog_dir" \
@@ -223,6 +312,7 @@ exec_sandboxed() {
         --setenv HOME "/home/agent" \
         --setenv TMPDIR "/tmp" \
         --setenv HOGMAN_STATE_DIR "/home/agent/.hogman" \
+        --setenv HOGMAN_NO_SERVICE "1" \
         "$@"
       ;;
     *)
@@ -245,8 +335,14 @@ case "$cmd" in
     ws=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --base) base="$2"; shift 2 ;;
-        --workspace) ws="$2"; shift 2 ;;
+        --base)
+          [ "$#" -ge 2 ] || die "--base requires a value"
+          base="$2"; shift 2
+          ;;
+        --workspace)
+          [ "$#" -ge 2 ] || die "--workspace requires a value"
+          ws="$2"; shift 2
+          ;;
         *) die "unknown option: $1" ;;
       esac
     done
@@ -258,16 +354,27 @@ case "$cmd" in
     [ ! -L "$ar" ] || die "refusing symlink agent directory: $ar"
     mkdir -p "$ar/h" "$ar/st" "$ar/run" "$ar/t"
     chmod 0700 "$ar" "$ar/h" "$ar/st" "$ar/run" "$ar/t"
+    verify_private_dir "$ar"
+    verify_private_dir "$ar/h"
+    verify_private_dir "$ar/st"
+    verify_private_dir "$ar/run"
+    verify_private_dir "$ar/t"
+    real_home="$(resolve_abs "$HOME")"
+    real_base="$(resolve_abs "$base")"
+    real_root="$(resolve_abs "$ar")"
     if [ -n "$ws" ]; then
       mkdir -p "$ws"
-      printf '%s\n' "$(resolve_abs "$ws")" > "$ar/.workspace"
+      real_ws="$(resolve_abs "$ws")"
     else
       mkdir -p "$ar/ws" && chmod 0700 "$ar/ws"
-      printf '%s\n' "$(resolve_abs "$ar/ws")" > "$ar/.workspace"
+      real_ws="$(resolve_abs "$ar/ws")"
     fi
+    validate_workspace "$real_ws" "$real_home" "$real_base" "$real_root"
+    [ ! -L "$ar/.workspace" ] || die "refusing symlink workspace file: $ar/.workspace"
+    printf '%s\n' "$real_ws" > "$ar/.workspace"
     chmod 0600 "$ar/.workspace"
-    check_sun_path_len "$(resolve_abs "$ar/st")"
-    echo "Initialized sandbox '$name' at $(resolve_abs "$ar") (state: $(resolve_abs "$ar/st"))"
+    check_sun_path_len "$real_root/st"
+    echo "Initialized sandbox '$name' at $real_root (state: $real_root/st)"
     ;;
   run|daemon)
     name="${1:-}"
@@ -278,8 +385,14 @@ case "$cmd" in
     ws=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --base) base="$2"; shift 2 ;;
-        --workspace) ws="$2"; shift 2 ;;
+        --base)
+          [ "$#" -ge 2 ] || die "--base requires a value"
+          base="$2"; shift 2
+          ;;
+        --workspace)
+          [ "$#" -ge 2 ] || die "--workspace requires a value"
+          ws="$2"; shift 2
+          ;;
         --) shift; break ;;
         *) break ;;
       esac
@@ -287,7 +400,12 @@ case "$cmd" in
     ar="$base/$name"
     [ -d "$ar/st" ] || die "sandbox '$name' not initialized (run: hogman-sandbox init $name)"
     if [ -z "$ws" ]; then
-      [ -f "$ar/.workspace" ] && ws="$(cat "$ar/.workspace")" || ws="$ar/ws"
+      if [ -e "$ar/.workspace" ] || [ -L "$ar/.workspace" ]; then
+        verify_private_file "$ar/.workspace"
+        ws="$(cat "$ar/.workspace")"
+      else
+        ws="$ar/ws"
+      fi
     fi
     if [ "$cmd" = "daemon" ]; then
       exec_sandboxed "$base" "$ar" "$ws" hogman daemon
@@ -304,7 +422,10 @@ case "$cmd" in
     base="$DEFAULT_BASE"
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --base) base="$2"; shift 2 ;;
+        --base)
+          [ "$#" -ge 2 ] || die "--base requires a value"
+          base="$2"; shift 2
+          ;;
         *) die "unknown option: $1" ;;
       esac
     done
@@ -312,7 +433,15 @@ case "$cmd" in
     ;;
   list)
     base="$DEFAULT_BASE"
-    [ "${1:-}" = "--base" ] && base="$2"
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --base)
+          [ "$#" -ge 2 ] || die "--base requires a value"
+          base="$2"; shift 2
+          ;;
+        *) die "unknown option: $1" ;;
+      esac
+    done
     [ -d "$base" ] || exit 0
     for d in "$base"/*/; do
       [ -d "$d/st" ] || continue

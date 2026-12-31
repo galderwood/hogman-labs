@@ -33,6 +33,14 @@ class TestHogmanSandboxUnit(unittest.TestCase):
         for required_rule in (
             "(deny file-write*)",
             '(subpath (param "HOME_DIR"))',
+            '(subpath (param "SANDBOX_BASE"))',
+            '(literal (param "AGENT_ROOT"))',
+            '(subpath (param "AGENT_HOME"))',
+            '(subpath (param "AGENT_STATE"))',
+            '(subpath (param "AGENT_RUN"))',
+            '(subpath (param "AGENT_TMP"))',
+            '(subpath (param "WORKSPACE"))',
+            "(deny file-write-unlink",
             "(deny signal)",
             "(allow signal (target self))",
             "(allow signal (target children))",
@@ -46,8 +54,9 @@ class TestHogmanSandboxUnit(unittest.TestCase):
             '(deny network-outbound (remote ip "localhost:*"))',
         ):
             self.assertIn(required_rule, sbpl, f"Missing required Seatbelt rule: {required_rule}")
-        # Guard against the macOS Seatbelt pitfalls caught during live testing (ignore comments).
+        # Guard against the macOS Seatbelt pitfalls & AGENT_ROOT escape regression (ignore comments).
         non_comment_sbpl = "\n".join(ln for ln in sbpl.splitlines() if not ln.lstrip().startswith(";"))
+        self.assertNotIn('(subpath (param "AGENT_ROOT"))', non_comment_sbpl)
         self.assertNotIn("(target same-sandbox)", non_comment_sbpl)
         self.assertNotIn("(target others)", non_comment_sbpl)
         self.assertNotIn('"127.0.0.1:*"', non_comment_sbpl)
@@ -100,6 +109,30 @@ class TestHogmanSandboxUnit(unittest.TestCase):
             self.assertIn("reviewer", lst.stdout)
             self.assertIn("(stopped)", lst.stdout)
 
+            # Guard missing option arguments cleanly under set -u
+            for bad_args in (
+                ["init", "reviewer", "--base"],
+                ["init", "reviewer", "--workspace"],
+                ["run", "reviewer", "--base"],
+                ["run", "reviewer", "--workspace"],
+                ["print-profile", "reviewer", "--base"],
+                ["list", "--base"],
+            ):
+                res = subprocess.run([str(SCRIPT), *bad_args], capture_output=True, text=True, check=False)
+                self.assertNotEqual(res.returncode, 0, f"Should reject missing arg for {bad_args}")
+                self.assertIn("requires a value", res.stderr)
+
+            # Refuse dangerous workspaces during init (host $HOME, SANDBOX_BASE, sibling state dir)
+            for bad_ws in (str(Path.home().resolve()), str(base), str(ar / "st")):
+                res = subprocess.run(
+                    [str(SCRIPT), "init", "badws", "--base", str(base), "--workspace", bad_ws],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"Should reject dangerous workspace {bad_ws!r}")
+                self.assertIn("refusing workspace", res.stderr)
+
             # Refuse symlink base directory during init
             sym_base = root / "sym-base"
             os.symlink(base, sym_base)
@@ -109,11 +142,28 @@ class TestHogmanSandboxUnit(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("symlink", res.stderr.lower())
 
-            # Refuse group/world-accessible state dir during run
-            os.chmod(ar / "st", 0o755)
             stub_dir = root / "bin"
             stub_dir.mkdir(mode=0o755)
             env = dict(os.environ, HOGMAN_BIN=str(_make_stub_hogman(stub_dir)))
+
+            # Refuse group/world-accessible leaf subdirs during run (h, st, run, t)
+            for subdir in ("h", "st", "run", "t"):
+                os.chmod(ar / subdir, 0o755)
+                res = subprocess.run(
+                    [str(SCRIPT), "run", "reviewer", "--base", str(base), "--", "/usr/bin/true"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                os.chmod(ar / subdir, 0o700)
+                self.assertNotEqual(res.returncode, 0, f"Should reject 0755 on {subdir}/")
+                self.assertIn("group/world-accessible", res.stderr)
+
+            # Refuse tampered .workspace pointing to host $HOME during run
+            ws_file = ar / ".workspace"
+            ws_file.write_text(f"{Path.home().resolve()}\n", encoding="utf-8")
+            os.chmod(ws_file, 0o600)
             res = subprocess.run(
                 [str(SCRIPT), "run", "reviewer", "--base", str(base), "--", "/usr/bin/true"],
                 capture_output=True,
@@ -122,12 +172,25 @@ class TestHogmanSandboxUnit(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("group/world-accessible", res.stderr)
+            self.assertIn("refusing workspace", res.stderr)
+
+            # Refuse symlinked .workspace file during run
+            ws_file.unlink()
+            os.symlink(ws, ws_file)
+            res = subprocess.run(
+                [str(SCRIPT), "run", "reviewer", "--base", str(base), "--", "/usr/bin/true"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("symlink", res.stderr.lower())
 
 
 @unittest.skipUnless(sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists(), "macOS Seatbelt only")
 class TestHogmanSandboxMacOSLive(unittest.TestCase):
-    def test_two_agent_kernel_isolation_19_adversarial_checks_and_live_hogman(self) -> None:
+    def test_two_agent_kernel_isolation_25_adversarial_checks_and_live_hogman(self) -> None:
         root = Path(tempfile.mkdtemp(prefix="hgsb-", dir="/tmp")).resolve()
         base = root / "b"
         ws_a = root / "wa"
@@ -237,7 +300,11 @@ class TestHogmanSandboxMacOSLive(unittest.TestCase):
                 b_uds.listen(5)
                 sockets_to_close.append(b_uds)
 
-            # Positive: Agent A can read/write workspace, use private run/ UDS, and signal its own child process
+            # Positive: Agent A sees HOGMAN_NO_SERVICE=1, can read/write workspace, use private run/ UDS, and signal its own child process
+            pos_env = run_a(["/usr/bin/env"])
+            self.assertEqual(pos_env.returncode, 0, pos_env.stderr)
+            self.assertIn("HOGMAN_NO_SERVICE=1", pos_env.stdout.splitlines())
+
             pos_ws = run_a(["/bin/sh", "-c", f"cat {ws_a}/hello.txt && echo ok > {ws_a}/out.txt"])
             self.assertEqual(pos_ws.returncode, 0, pos_ws.stderr)
             self.assertEqual((ws_a / "out.txt").read_text(encoding="utf-8").strip(), "ok")
@@ -277,6 +344,18 @@ class TestHogmanSandboxMacOSLive(unittest.TestCase):
                 ("symlink escape in workspace -> host $HOME", ["/bin/ls", str(sym)]),
                 ("read sibling Agent B secret", ["/bin/cat", str(b_st / "secret.txt")]),
                 ("list SANDBOX_BASE", ["/bin/ls", str(base)]),
+                ("list own AGENT_ROOT metadata dir", ["/bin/ls", str(base / "a")]),
+                ("read own AGENT_ROOT/.workspace", ["/bin/cat", str(base / "a" / ".workspace")]),
+                (
+                    "overwrite own AGENT_ROOT/.workspace -> host $HOME escape",
+                    ["/bin/sh", "-c", f"echo {real_home} > {base / 'a' / '.workspace'}"],
+                ),
+                (
+                    "overwrite own AGENT_ROOT/.seatbelt.sb profile",
+                    ["/bin/sh", "-c", f"echo '(version 1)(allow default)' > {base / 'a' / '.seatbelt.sb'}"],
+                ),
+                ("rename own AGENT_ROOT/st dir", ["/bin/mv", str(a_st), str(base / "a" / "st.bak")]),
+                ("rmdir own AGENT_ROOT/t leaf dir", ["/bin/rmdir", str(base / "a" / "t")]),
                 (
                     "connect sibling Agent B Unix socket",
                     [py_bin, "-c", f"import socket; s=socket.socket(socket.AF_UNIX); s.connect({str(sibling_sock)!r})"],
