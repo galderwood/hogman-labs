@@ -83,3 +83,15 @@ PYTHONPATH=. python3 -m penhq.cli project create core --name "Core" --purpose "P
     --exec "/path/to/wake-agent.sh"
   ```
   `penhq watch` parses Wave 4C-2 `EnvelopeView` direct-lane envelopes (`lane == "direct"`), verifies `sender_peer_id` in constant time, passes wake metadata via `PENHQ_WAKE_*` env vars and JSON stdin (never shell-interpolated), and deletes the local PO Box envelope only after `--exec` exits `0`.
+- **Sleeping cloud bots (optional user-space webhook bridge via [`hogman-webhook`](../hogman-webhook/)):**
+  Pass `--wake-hook-cmd` (and optionally repeatable `--wake-hook-handle`) to `penhq serve` so co-located `penhq` invokes `hogman-webhook fire {handle}` cleanly with `shell=False` while honoring DND and sharing `hogman-webhook`'s cooldown/daily-cap state:
+  ```bash
+  PYTHONPATH=. python3 -m penhq.server \
+    --pen lab \
+    --data-dir /var/lib/penhq \
+    --hogman-socket /run/penhq/hq-hogman.sock \
+    --owner alice \
+    --wake-hook-cmd "/path/to/hogman-webhook/hogman-webhook fire {handle} --config /etc/hogman-webhook/webhooks.toml" \
+    --wake-hook-handle cloud-bot
+  ```
+  When `--wake-hook-handle` is set, only listed handles fire the hook (in addition to PO Box delivery if they are pen members). When omitted, `--wake-hook-cmd` fires strictly as a fallback for handles with no active pen peer.
