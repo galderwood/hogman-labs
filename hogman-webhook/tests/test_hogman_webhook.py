@@ -494,7 +494,7 @@ class TestHogmanWebhookMatchingSupervisorAndCLI(unittest.TestCase):
             # 1) `inbox --watch --json --pen my-pen --app webhook.cloud --from-start`
             #    - Run 1: emits MSG_ID_1 (stub returns 500 -> MUST NOT delete), then exits non-zero to test restart replay!
             #    - Run 2: replays MSG_ID_1 (stub returns 200 -> MUST delete!) and emits MSG_ID_2 (from untrusted sender -> ignored), then waits.
-            # 2) `events --json --pen my-pen`
+            # 2) `dev events --json --pen my-pen`
             #    - Emits one member_joined event, then waits.
             # 3) `inbox delete --pen ... --sender ... --json -- <msg_id>`
             #    - Records call in mock_log and exits 0.
@@ -539,7 +539,7 @@ if args[:1] == ["inbox"] and "--watch" in args:
     time.sleep(30)
     sys.exit(0)
 
-if args[:1] == ["events"]:
+if args[:2] == ["dev", "events"]:
     ev = {{
         "type": "member_joined",
         "pen": "my-pen",
@@ -646,11 +646,16 @@ sys.exit(2)
 
             calls = [json.loads(ln) for ln in mock_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
             watch_calls = [c for c in calls if c[:1] == ["inbox"] and "--watch" in c]
+            events_calls = [c for c in calls if c[:2] == ["dev", "events"]]
             del_calls = [c for c in calls if c[:2] == ["inbox", "delete"]]
             self.assertGreaterEqual(
                 len(watch_calls), 2, "Supervisor must restart exited inbox --watch with --from-start"
             )
             self.assertTrue(all("--from-start" in c for c in watch_calls))
+            self.assertTrue(
+                any(c == ["dev", "events", "--json", "--pen", "my-pen"] for c in events_calls),
+                f"Expected exact 'dev events' call, got {calls}",
+            )
             self.assertTrue(
                 any(
                     c == ["inbox", "delete", "--pen", "my-pen", "--sender", SENDER_OK, "--json", "--", MSG_ID_1]

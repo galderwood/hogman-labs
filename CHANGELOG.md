@@ -8,6 +8,7 @@ All notable changes to `hogman-labs` are documented in this file.
 - `hogman-ssh/`: send SSH `exit-status` before `sftp.Server.Close()` in `runSFTP` so OpenSSH 9+ SFTP-mode `scp` exits `0` instead of `1` after transferring files cleanly, and replace the process via `syscall.Exec` on Unix in zero-setup direct mode (`runDirect`).
 
 ### Changed
+- `hogman-webhook/` & project READMEs: updated daemon metadata event streaming from `hogman events --json` to `hogman dev events --json` and aligned `hogman-sandbox` / `hogman-webhook` quickstarts for Hogman `v0.2.18`.
 - Added a `Hogman Features Used` section to all 8 project READMEs (`penhq`, `hogman-auth-bridge`, `hogman-exit`, `hogman-sandbox`, `hogman-ssh`, `hogman-webhook`, `hogpool`, `ticketsd`) highlighting the exact Hogman primitives each tool builds on.
 - `README.md`: compacted the `Projects` directory into a one-line-per-project alphabetical bullet list (name link + short description) so it stays readable at scale.
 - `penhq/`: restricted `ticket_stale` reminders to untouched `in_review` tickets (so unclaimed `open` backlog/deferred tickets stay in the assignee's sticky inbox without firing timer wakes, while expired `claimed` leases continue to fire `lease_expired`), and switched stale age calculation to DST-safe UTC (`calendar.timegm`).
