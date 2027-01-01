@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import base64
+import contextlib
+import io
 import json
+import os
 import socket
 import socketserver
 import stat
@@ -10,10 +14,10 @@ import textwrap
 import threading
 import time
 import unittest
-import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from penhq.cli import PenHQClient
 from penhq.hogman import (
@@ -21,14 +25,15 @@ from penhq.hogman import (
     HogmanWakeDispatcher,
     PenDirectory,
     parse_hogman_wake_line,
+    resolve_hogman_bin,
 )
 from penhq.server import PenHQApp, PenHQServerRunner
 from penhq.store import (
     ConflictError,
     ForbiddenError,
-    PayloadTooLargeError,
     PenHQStore,
     ValidationError,
+    WakeIntent,
 )
 from penhq.watcher import HogmanWakeWatcher, WatchConfig, handle_wake_line
 
@@ -119,7 +124,6 @@ def _start_mock_api_sock(sock_path: Path) -> tuple[_MockUnixServer, list[dict[st
         def do_POST(self) -> None:
             n = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(n).decode("utf-8"))
-            # Enforce Hogman Wave 4C-2 ApiSendMessageRequest (`#[serde(deny_unknown_fields)]`)
             allowed_keys = {"peer_id", "recipient", "app", "text", "payload_b64"}
             unknown = set(body.keys()) - allowed_keys
             has_text = body.get("text") is not None
@@ -179,7 +183,16 @@ class TestPenHQStore(unittest.TestCase):
         self.store.close()
         self._tmp.cleanup()
 
-    def test_ticket_cas_owner_neq_checker_and_dependency_unblock(self) -> None:
+    def test_ticket_cas_owner_neq_checker_and_review_lifecycle(self) -> None:
+        # Assignee is always required
+        with self.assertRaises(ValidationError):
+            self.store.create_ticket(
+                project_slug="core",
+                title="Orphan ticket",
+                actor="dev",
+                actor_peer_id=DEV_PEER,
+            )
+
         t1, w1 = self.store.create_ticket(
             project_slug="core",
             title="Deploy site",
@@ -188,6 +201,7 @@ class TestPenHQStore(unittest.TestCase):
             assignee="deployer",
         )
         self.assertEqual(t1["ref"], "T-1")
+        self.assertEqual(t1["status"], "open")
         self.assertEqual(len(w1), 1)
         self.assertEqual(w1[0].target_handle, "deployer")
         self.assertEqual(w1[0].reason, "ticket_assigned")
@@ -199,21 +213,8 @@ class TestPenHQStore(unittest.TestCase):
             actor_peer_id=DEV_PEER,
             assignee="dev",
             checker="reviewer",
-            depends_on=["T-1"],
         )
-        self.assertEqual(t2["blocked_by"], ["T-1"])
         self.assertEqual(w2, [])
-
-        # Cannot claim, submit, or complete T-2 while T-1 is unmet (409 Conflict)
-        with self.assertRaises(ConflictError) as ctx_blk_claim:
-            self.store.claim_ticket(ref="T-2", actor="dev", actor_peer_id=DEV_PEER)
-        self.assertEqual(ctx_blk_claim.exception.current["blocked_by"], ["T-1"])
-        with self.assertRaises(ConflictError) as ctx_blk_submit:
-            self.store.submit_for_review(ref="T-2", actor="dev", actor_peer_id=DEV_PEER, summary_md="Premature")
-        self.assertEqual(ctx_blk_submit.exception.current["blocked_by"], ["T-1"])
-        with self.assertRaises(ConflictError) as ctx_blk_done:
-            self.store.complete_ticket(ref="T-2", actor="dev", actor_peer_id=DEV_PEER)
-        self.assertEqual(ctx_blk_done.exception.current["blocked_by"], ["T-1"])
 
         # Optimistic CAS mismatch returns ConflictError with current ticket
         with self.assertRaises(ConflictError) as ctx:
@@ -221,21 +222,28 @@ class TestPenHQStore(unittest.TestCase):
         self.assertIsNotNone(ctx.exception.current)
         self.assertEqual(ctx.exception.current["version"], 1)
 
-        # Claim T-1 and verify double-claim by another agent fails with 409
+        # Claim T-1 (-> in_progress) and verify double-claim by another agent fails with 409
         claimed, _ = self.store.claim_ticket(ref="T-1", actor="deployer", actor_peer_id=DEPLOY_PEER, expected_version=1)
-        self.assertEqual(claimed["status"], "claimed")
+        self.assertEqual(claimed["status"], "in_progress")
         with self.assertRaises(ConflictError):
             self.store.claim_ticket(ref="T-1", actor="dev", actor_peer_id=DEV_PEER)
 
-        # Completing T-1 atomically unblocks T-2 and emits dependency_resolved + ticket_done wakes to @dev
+        # Reassigning an in_progress ticket to someone else resets status -> open and clears claimed_by
+        reassigned, r_wakes = self.store.assign_ticket(
+            ref="T-1", actor="alice", actor_peer_id=OWNER_PEER, assignee="dev", reason="Handoff"
+        )
+        self.assertEqual(reassigned["status"], "open")
+        self.assertIsNone(reassigned["claimed_by"])
+        self.assertEqual(reassigned["assignee"], "dev")
+        self.assertEqual([(w.target_handle, w.reason) for w in r_wakes], [("dev", "ticket_assigned")])
+
+        # Completing T-1 directly (no checker) succeeds and wakes requester when actor != requester
+        self.store.assign_ticket(ref="T-1", actor="alice", actor_peer_id=OWNER_PEER, assignee="deployer")
         done_t1, done_wakes = self.store.complete_ticket(ref="T-1", actor="deployer", actor_peer_id=DEPLOY_PEER)
         self.assertEqual(done_t1["status"], "done")
-        wake_pairs = {(w.target_handle, w.reason, w.ticket_ref) for w in done_wakes}
-        self.assertIn(("dev", "dependency_resolved", "T-2"), wake_pairs)
-        self.assertIn(("dev", "ticket_done", "T-1"), wake_pairs)
-        self.assertEqual(self.store.get_ticket("T-2")["blocked_by"], [])
+        self.assertIn(("dev", "ticket_done", "T-1"), {(w.target_handle, w.reason, w.ticket_ref) for w in done_wakes})
 
-        # Even once unblocked, dev cannot self-close T-2 when designated checker is set (403 Forbidden)
+        # Dev cannot self-close T-2 when designated checker is set (403 Forbidden)
         with self.assertRaises(ForbiddenError):
             self.store.complete_ticket(ref="T-2", actor="dev", actor_peer_id=DEV_PEER)
 
@@ -290,51 +298,15 @@ class TestPenHQStore(unittest.TestCase):
         )
         self.assertIn(("dev", "ticket_done"), {(w.target_handle, w.reason) for w in pass_wakes})
 
-    def test_human_approval_sticky_inbox_decisions_search_stale_and_artifacts(self) -> None:
-        # Human approval ticket T-1 -> agent cannot approve, human @alice can
-        t1, wakes = self.store.create_ticket(
-            project_slug="core",
-            kind="human_approval",
-            title="Promote release?",
-            actor="dev",
-            actor_peer_id=DEV_PEER,
-            assignee="alice",
-            options=["promote", "hold"],
-        )
-        self.assertEqual(t1["status"], "blocked_human")
-        self.assertEqual(wakes[0].reason, "human_approval_requested")
-
-        with self.assertRaises(ForbiddenError):
-            self.store.resolve_human_decision(
-                ref="T-1",
-                actor="dev",
-                actor_peer_id=DEV_PEER,
-                actor_is_human_or_owner=False,
-                option="promote",
-            )
-
-        decided, dec_wakes = self.store.resolve_human_decision(
-            ref="T-1",
-            actor="alice",
-            actor_peer_id=OWNER_PEER,
-            actor_is_human_or_owner=True,
-            option="promote",
-            notes_md="Approved.",
-        )
-        self.assertEqual(decided["status"], "done")
-        self.assertEqual(decided["decision_option"], "promote")
-        self.assertTrue(dec_wakes[0].urgent)
-        self.assertEqual(dec_wakes[0].target_handle, "dev")
-
+    def test_sticky_inbox_decisions_brief_and_search(self) -> None:
         # Sticky inbox vs log ack: log mention disappears on ack, assigned ticket stays!
-        sticky_t, _ = self.store.create_ticket(
+        self.store.create_ticket(
             project_slug="core",
             title="Sticky task for deployer",
             actor="dev",
             actor_peer_id=DEV_PEER,
             assignee="deployer",
             checker="reviewer",
-            stale_after_s=60,
         )
         self.store.post_log_entry(
             project_slug="core",
@@ -351,36 +323,12 @@ class TestPenHQStore(unittest.TestCase):
         self.assertEqual(after["counts"]["unread_mentions"], 0)
         self.assertEqual(after["counts"]["assigned"], 1)  # Sticky!
 
-        # Unclaimed `open` backlog tickets must NOT fire ticket_stale wakes on a timer
-        future = time.time() + 3600
-        self.assertEqual(self.store.sweep_stale_tickets(now_ts=future), [])
-
-        # Claimed tickets DO fire lease_expired once their lease expires and return to open
-        self.store.claim_ticket(
-            ref=sticky_t["ref"],
-            actor="deployer",
-            actor_peer_id=DEPLOY_PEER,
-            lease_s=60,
-        )
-        lease_wakes = self.store.sweep_stale_tickets(now_ts=time.time() + 120)
-        self.assertEqual(
-            {(w.target_handle, w.reason) for w in lease_wakes},
-            {("deployer", "lease_expired"), ("dev", "lease_expired")},
-        )
-        self.assertEqual(self.store.get_ticket(sticky_t["ref"])["status"], "open")
-        self.assertEqual(self.store.sweep_stale_tickets(now_ts=time.time() + 7200), [])
-
-        # Submitted `in_review` tickets DO send ONE ticket_stale reminder to checker after stale_after_s
-        self.store.claim_ticket(ref=sticky_t["ref"], actor="deployer", actor_peer_id=DEPLOY_PEER)
-        self.store.submit_for_review(
-            ref=sticky_t["ref"],
-            actor="deployer",
-            actor_peer_id=DEPLOY_PEER,
-            summary_md="Ready for verification.",
-        )
-        stale_wakes = self.store.sweep_stale_tickets(now_ts=time.time() + 120)
-        self.assertEqual([(w.target_handle, w.reason) for w in stale_wakes], [("reviewer", "ticket_stale")])
-        self.assertEqual(self.store.sweep_stale_tickets(now_ts=time.time() + 240), [])
+        # Mutable project brief updates cleanly without version/ETag ceremony
+        updated = self.store.update_project_brief(slug="core", actor="alice", brief_md="Updated living brief")
+        self.assertEqual(updated["brief_md"], "Updated living brief")
+        brief = self.store.get_project_brief("core", caller_handle="deployer")
+        self.assertNotIn("etag", brief)
+        self.assertEqual(len(brief["caller_summary"]["assigned_to_you"]), 1)
 
         # Decisions & supersede + FTS5 search
         d1 = self.store.create_decision(
@@ -398,36 +346,6 @@ class TestPenHQStore(unittest.TestCase):
         self.assertEqual([d["ref"] for d in active], ["D-2"])
         hits = self.store.search("checklist")
         self.assertTrue(any(h["entity_type"] == "log" for h in hits))
-
-        # Artifacts: safe storage + unsafe filename rejection + empty rejection
-        art = self.store.store_artifact(
-            project_slug="core",
-            filename="report.log",
-            content_type="text/plain",
-            data=b"hello artifact",
-            uploaded_by="dev",
-            ticket_ref="T-2",
-        )
-        meta, raw = self.store.read_artifact(art["id"])
-        self.assertEqual(raw, b"hello artifact")
-        self.assertEqual(meta["filename"], "report.log")
-
-        with self.assertRaises(ValidationError):
-            self.store.store_artifact(
-                project_slug="core",
-                filename="../escape.txt",
-                content_type="text/plain",
-                data=b"nope",
-                uploaded_by="dev",
-            )
-        with self.assertRaises(PayloadTooLargeError):
-            self.store.store_artifact(
-                project_slug="core",
-                filename="huge.bin",
-                content_type="application/octet-stream",
-                data=b"0" * (10 * 1024 * 1024 + 1),
-                uploaded_by="dev",
-            )
 
 
 class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
@@ -467,7 +385,7 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         self.mock_api.server_close()
         self._tmp.cleanup()
 
-    def test_identity_security_boundaries_dual_socket_and_xss_csrf(self) -> None:
+    def test_identity_security_boundaries_dual_socket_and_xss(self) -> None:
         # 0. Loopback TCP --listen MUST fail closed without explicit opt-in and reject 'localhost' / non-loopback!
         with self.assertRaises(ValueError):
             PenHQServerRunner(self.app, listen_tcp=("127.0.0.1", 0))
@@ -522,7 +440,7 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         )
         self.assertEqual(st, 403)
 
-        # Forward-compat Hogman v0.2.15 header-direct mode: valid active peer + matching handle + member_id -> 200.
+        # Hogman v0.2.15+ header-direct mode: valid active peer + matching handle + member_id -> 200.
         st, _, raw = hog.request(
             "GET",
             "/v1/whoami",
@@ -564,124 +482,51 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         )
         self.assertEqual(st, 403)
 
-        # 8. Owner sets up project + creates human_approval ticket with XSS payload in title
+        # 8. Web UI escapes HTML properly (zero raw <script>) and serves strict CSP + read-only pages
         loc.request_json("POST", "/v1/projects", json_body={"slug": "web", "name": "Web", "purpose": "UI test"})
-        st, _, raw = hog.request(
+        st, _, _ = hog.request(
             "POST",
             "/v1/tickets",
             json_body={
                 "project": "web",
-                "kind": "human_approval",
                 "title": '<script>alert("xss")</script>',
                 "assignee": "alice",
-                "options": ["approve", "reject"],
             },
             headers={"X-Hogman-Peer-Id": DEV_PEER},
         )
         self.assertEqual(st, 201)
         self.assertEqual(self.sent_wakes[-1]["peer_id"], OWNER_PEER)
 
-        # Web UI escapes HTML properly (zero raw <script>)
         tcp_client = PenHQClient(url=self.tcp_url)
-        st, hdrs, html_raw = tcp_client.request("GET", "/", headers={"X-Hogman-Peer-Id": OWNER_PEER})
-        self.assertEqual(st, 200)
-        html_str = html_raw.decode("utf-8")
-        self.assertNotIn("<script>alert", html_str)
-        self.assertIn("&lt;script&gt;alert", html_str)
-        self.assertIn("frame-ancestors 'none'", hdrs.get("content-security-policy", ""))
+        for ui_path in ("/", "/org", "/projects/web", "/tickets/T-1", "/search?q=xss"):
+            st, hdrs, html_raw = tcp_client.request("GET", ui_path, headers={"X-Hogman-Peer-Id": OWNER_PEER})
+            self.assertEqual(st, 200, ui_path)
+            html_str = html_raw.decode("utf-8")
+            self.assertNotIn("<script>alert", html_str)
+            self.assertIn("frame-ancestors 'none'", hdrs.get("content-security-policy", ""))
+        st, _, dash_raw = tcp_client.request("GET", "/", headers={"X-Hogman-Peer-Id": OWNER_PEER})
+        self.assertIn("&lt;script&gt;alert", dash_raw.decode("utf-8"))
 
-        # Cross-site UI POST rejected (403); missing both Sec-Fetch-Site and Origin rejected (403);
-        # Origin matching X-Forwarded-Host (hogman-hostd ALPN_WEB) passes (303) while mismatched Origin fails (403)!
-        form_bytes = urllib.parse.urlencode({"option": "approve", "notes_md": "ok"}).encode("utf-8")
-        st, _, _ = tcp_client.request(
-            "POST",
-            "/ui/tickets/T-1/approve",
-            raw_body=form_bytes,
-            headers={
-                "X-Hogman-Peer-Id": OWNER_PEER,
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Sec-Fetch-Site": "cross-site",
-            },
-        )
-        self.assertEqual(st, 403)
+        # Trimmed endpoints return 404 cleanly
+        for method, removed_path in (
+            ("POST", "/v1/me/dnd"),
+            ("POST", "/v1/projects/web/artifacts"),
+            ("GET", "/v1/artifacts/deadbeef"),
+            ("POST", "/v1/tickets/T-1/heartbeat"),
+            ("POST", "/v1/tickets/T-1/release"),
+            ("POST", "/v1/tickets/T-1/escalate"),
+            ("POST", "/v1/tickets/T-1/approve"),
+            ("POST", "/ui/tickets/T-1/approve"),
+        ):
+            st, _, _ = hog.request(method, removed_path, json_body={}, headers={"X-Hogman-Peer-Id": OWNER_PEER})
+            self.assertEqual(st, 404, f"{method} {removed_path} should be removed (404)")
 
-        st, _, _ = tcp_client.request(
-            "POST",
-            "/ui/tickets/T-1/approve",
-            raw_body=form_bytes,
-            headers={
-                "X-Hogman-Peer-Id": OWNER_PEER,
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-        )
-        self.assertEqual(st, 403)
-
-        st, _, _ = tcp_client.request(
-            "POST",
-            "/ui/tickets/T-1/approve",
-            raw_body=form_bytes,
-            headers={
-                "X-Hogman-Peer-Id": OWNER_PEER,
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Origin": "https://evil.example",
-                "X-Forwarded-Host": "hq--lab-pen.p.hogpen.network",
-            },
-        )
-        self.assertEqual(st, 403)
-
-        st, _, _ = tcp_client.request(
-            "POST",
-            "/ui/tickets/T-1/approve",
-            raw_body=form_bytes,
-            headers={
-                "X-Hogman-Peer-Id": OWNER_PEER,
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Origin": "https://hq--lab-pen.p.hogpen.network",
-                "X-Forwarded-Host": "hq--lab-pen.p.hogpen.network",
-            },
-        )
-        self.assertEqual(st, 303)
-        self.assertEqual(self.sent_wakes[-1]["peer_id"], DEV_PEER)
-        self.assertEqual(json.loads(self.sent_wakes[-1]["text"])["reason"], "human_decision_resolved")
-
-    def test_dnd_defers_non_urgent_wake_and_self_peer_is_skipped(self) -> None:
+    def test_self_peer_is_skipped_on_wake(self) -> None:
         loc = PenHQClient(socket_path=self.local_sock)
         hog = PenHQClient(socket_path=self.hogman_sock)
         loc.request_json("POST", "/v1/projects", json_body={"slug": "ops", "name": "Ops", "purpose": "Ops"})
 
-        # Deployer sets DND
-        st, _, _ = hog.request(
-            "POST",
-            "/v1/me/dnd",
-            json_body={"enabled": True, "duration_minutes": 30, "reason": "focused"},
-            headers={"X-Hogman-Peer-Id": DEPLOY_PEER},
-        )
-        self.assertEqual(st, 200)
-
         before_cnt = len(self.sent_wakes)
-        # Normal priority ticket -> DND deferred (zero api.sock POST!)
-        st, _, raw = hog.request(
-            "POST",
-            "/v1/tickets",
-            json_body={"project": "ops", "title": "Routine check", "assignee": "deployer"},
-            headers={"X-Hogman-Peer-Id": DEV_PEER},
-        )
-        self.assertEqual(st, 201)
-        self.assertEqual(len(self.sent_wakes), before_cnt)
-        self.assertEqual(json.loads(raw)["wakes"][0]["status"], "dnd_deferred")
-
-        # Urgent priority ticket -> bypasses DND!
-        st, _, raw = hog.request(
-            "POST",
-            "/v1/tickets",
-            json_body={"project": "ops", "title": "P0 outage", "priority": "urgent", "assignee": "deployer"},
-            headers={"X-Hogman-Peer-Id": DEV_PEER},
-        )
-        self.assertEqual(st, 201)
-        self.assertEqual(len(self.sent_wakes), before_cnt + 1)
-        self.assertEqual(self.sent_wakes[-1]["peer_id"], DEPLOY_PEER)
-
-        # Assigning to host's own peer (hq-host, is_self=True) -> cleanly logged as self_peer_skipped!
         st, _, raw = hog.request(
             "POST",
             "/v1/tickets",
@@ -689,12 +534,10 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
             headers={"X-Hogman-Peer-Id": DEV_PEER},
         )
         self.assertEqual(st, 201)
+        self.assertEqual(len(self.sent_wakes), before_cnt)
         self.assertEqual(json.loads(raw)["wakes"][0]["status"], "self_peer_skipped")
 
     def test_cli_end_to_end_over_local_socket(self) -> None:
-        import contextlib
-        import io
-
         from penhq import cli as penhq_cli
 
         def _run(*args: str) -> Any:
@@ -711,7 +554,7 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         tk = _run("ticket", "create", "demo", "Ship feature", "--to", "dev", "--checker", "reviewer")
         self.assertEqual(tk["ref"], "T-1")
         _run("decision", "create", "demo", "Adopt Pen HQ", "-m", "Zero passwords or bearer tokens", "--ticket", "T-1")
-        _run("log", "post", "demo", "-m", "First milestone reached", "--kind", "milestone", "--ticket", "T-1")
+        _run("log", "post", "demo", "-m", "First milestone reached", "--ticket", "T-1")
         hits = _run("search", "milestone")
         self.assertTrue(any(r["entity_type"] == "log" for r in hits["results"]))
         brief = _run("project", "brief", "demo")
@@ -736,16 +579,19 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
             self.assertEqual(idx["pen"], PEN)
             self.assertEqual(idx["caller"]["handle"], "dev")
             self.assertEqual(idx["enums"]["verdicts"], ["pass", "reject"])
+            self.assertEqual(
+                idx["enums"]["ticket_statuses"], ["canceled", "done", "in_progress", "in_review", "open"]
+            )
             self.assertEqual(idx["rules"]["verify_transitions"], {"pass": "done", "reject": "open"})
             route_pairs = {(r["method"], r["path"]) for r in idx["routes"]}
             self.assertIn(("POST", "/v1/tickets/{ref}/verify"), route_pairs)
             self.assertIn(("POST", "/v1/tickets/{ref}/submit"), route_pairs)
             self.assertIn(("GET", "/v1"), route_pairs)
+            self.assertNotIn(("POST", "/v1/me/dnd"), route_pairs)
+            self.assertNotIn(("POST", "/v1/tickets/{ref}/escalate"), route_pairs)
             inbox_route = next(r for r in idx["routes"] if r["method"] == "GET" and r["path"] == "/v1/inbox")
             self.assertIn("assigned_tickets", inbox_route["response_fields"])
             self.assertIn("review_requests", inbox_route["response_fields"])
-            self.assertIn("assigned_tickets", inbox_route["summary"])
-            self.assertIn("review_requests", inbox_route["summary"])
 
         # UTF-8 BOM (Windows PowerShell 5.1 Set-Content -Encoding UTF8) is accepted cleanly;
         # malformed JSON reports exact line/column; invalid UTF-8 fails cleanly with 400.
@@ -780,57 +626,35 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         self.assertEqual(st, 400)
         self.assertIn("UTF-8", json.loads(raw)["error"]["message"])
 
-        # HTTP-level blocked_by 409, empty summary_md 400, and explicit status/verdict echo on /verify
+        # Ticket HTTP workflow: assignee required, claim -> in_progress, empty summary_md 400, verify reject echo
         loc.request_json("POST", "/v1/projects", json_body={"slug": "api", "name": "API", "purpose": "Guard test"})
-        st, _, _ = hog.request(
+        st, _, raw = hog.request(
             "POST",
             "/v1/tickets",
-            json_body={"project": "api", "title": "Prereq", "assignee": "deployer"},
+            json_body={"project": "api", "title": "Orphan"},
             headers={"X-Hogman-Peer-Id": DEV_PEER},
         )
-        self.assertEqual(st, 201)
+        self.assertEqual(st, 400, f"Ticket without assignee must be rejected: {raw}")
+
         st, _, _ = hog.request(
             "POST",
             "/v1/tickets",
-            json_body={
-                "project": "api",
-                "title": "Dependent",
-                "assignee": "dev",
-                "checker": "reviewer",
-                "depends_on": ["T-1"],
-            },
+            json_body={"project": "api", "title": "Reviewed task", "assignee": "dev", "checker": "reviewer"},
             headers={"X-Hogman-Peer-Id": DEV_PEER},
         )
         self.assertEqual(st, 201)
 
-        # Blocked T-2 rejects /claim, /submit, /done with 409 Conflict
-        for action, payload in (
-            ("claim", {}),
-            ("submit", {"summary_md": "Premature"}),
-            ("done", {"resolution_md": "Premature"}),
-        ):
-            st, _, raw = hog.request(
-                "POST",
-                f"/v1/tickets/T-2/{action}",
-                json_body=payload,
-                headers={"X-Hogman-Peer-Id": DEV_PEER},
-            )
-            self.assertEqual(st, 409, f"{action} should return 409 while blocked")
-            err = json.loads(raw)["error"]
-            self.assertEqual(err["current"]["blocked_by"], ["T-1"])
+        st, _, raw = hog.request("POST", "/v1/tickets/T-1/claim", json_body={}, headers={"X-Hogman-Peer-Id": DEV_PEER})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["status"], "in_progress")
 
-        # Complete T-1 -> T-2 unblocks; empty summary_md fails 400; valid submit + verify reject echoes status='open'
-        st, _, _ = hog.request("POST", "/v1/tickets/T-1/done", json_body={}, headers={"X-Hogman-Peer-Id": DEPLOY_PEER})
-        self.assertEqual(st, 200)
-        st, _, _ = hog.request("POST", "/v1/tickets/T-2/claim", json_body={}, headers={"X-Hogman-Peer-Id": DEV_PEER})
-        self.assertEqual(st, 200)
         st, _, _ = hog.request(
-            "POST", "/v1/tickets/T-2/submit", json_body={"summary_md": ""}, headers={"X-Hogman-Peer-Id": DEV_PEER}
+            "POST", "/v1/tickets/T-1/submit", json_body={"summary_md": ""}, headers={"X-Hogman-Peer-Id": DEV_PEER}
         )
         self.assertEqual(st, 400)
         st, _, _ = hog.request(
             "POST",
-            "/v1/tickets/T-2/submit",
+            "/v1/tickets/T-1/submit",
             json_body={"summary_md": "Ready for review"},
             headers={"X-Hogman-Peer-Id": DEV_PEER},
         )
@@ -838,19 +662,19 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
 
         st, _, raw = hog.request(
             "POST",
-            "/v1/tickets/T-2/verify",
+            "/v1/tickets/T-1/verify",
             json_body={"verdict": "reject", "notes_md": "Needs tests"},
             headers={"X-Hogman-Peer-Id": REVIEW_PEER},
         )
         self.assertEqual(st, 200)
         ver_resp = json.loads(raw)
         self.assertEqual(list(ver_resp.keys())[:4], ["ref", "status", "previous_status", "verdict"])
-        self.assertEqual(ver_resp["ref"], "T-2")
+        self.assertEqual(ver_resp["ref"], "T-1")
         self.assertEqual(ver_resp["status"], "open")
         self.assertEqual(ver_resp["previous_status"], "in_review")
         self.assertEqual(ver_resp["verdict"], "reject")
 
-        # Live UI auto-refresh: /ui/live.js, data-state-version, and /v1/state-version advances on mutations
+        # Live UI auto-refresh: /ui/live.js, data-state-version, nowrap ref, and /v1/state-version advances
         st, hdrs, js_body = hog.request("GET", "/ui/live.js", headers={"X-Hogman-Peer-Id": DEV_PEER})
         self.assertEqual(st, 200)
         self.assertIn("application/javascript", hdrs.get("content-type", ""))
@@ -865,12 +689,12 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn(f'data-state-version="{ver1}"'.encode("utf-8"), dash_raw)
         self.assertIn(b'<script src="/ui/live.js" defer></script>', dash_raw)
+        self.assertIn(b'<td class="nowrap"><a href="/tickets/T-1">', dash_raw)
 
-        # Mutating log or canceling a ticket advances /v1/state-version
         st, _, _ = hog.request(
             "POST",
             "/v1/projects/api/log",
-            json_body={"body_md": "Live refresh trigger", "kind": "note"},
+            json_body={"body_md": "Live refresh trigger"},
             headers={"X-Hogman-Peer-Id": DEV_PEER},
         )
         self.assertEqual(st, 201)
@@ -879,65 +703,18 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         ver2 = json.loads(v2_raw)["version"]
         self.assertNotEqual(ver1, ver2)
 
-        st, _, _ = hog.request(
-            "POST",
-            "/v1/tickets/T-2/cancel",
-            json_body={"reason": "Done testing"},
-            headers={"X-Hogman-Peer-Id": DEV_PEER},
-        )
-        self.assertEqual(st, 200)
-        st, _, v3_raw = hog.request("GET", "/v1/state-version", headers={"X-Hogman-Peer-Id": DEV_PEER})
-        self.assertEqual(st, 200)
-        ver3 = json.loads(v3_raw)["version"]
-        self.assertNotEqual(ver2, ver3)
-
-        # Required assignee on work/bug/review tickets; human_approval still permits unassigned;
-        # POST /v1/tickets/{ref}/assign reassigns + wakes and enforces owner != checker.
-        for kind in ("work", "bug", "review"):
-            st, _, raw = hog.request(
-                "POST",
-                "/v1/tickets",
-                json_body={"project": "api", "kind": kind, "title": f"Orphan {kind}"},
-                headers={"X-Hogman-Peer-Id": DEV_PEER},
-            )
-            self.assertEqual(st, 400, f"{kind} ticket without assignee must be rejected: {raw}")
-
-        st, _, raw = hog.request(
-            "POST",
-            "/v1/tickets",
-            json_body={"project": "api", "kind": "human_approval", "title": "Unassigned human gate"},
-            headers={"X-Hogman-Peer-Id": DEV_PEER},
-        )
-        self.assertEqual(st, 201, raw)
-        ha_ref = json.loads(raw)["ref"]
-
-        # Dashboard renders nowrap ref and 'unassigned' without a stray '@'
-        st, _, dash2 = hog.request("GET", "/", headers={"X-Hogman-Peer-Id": DEV_PEER})
-        self.assertEqual(st, 200)
-        self.assertIn(f'<td class="nowrap"><a href="/tickets/{ha_ref}">'.encode("utf-8"), dash2)
-        self.assertNotIn(b"@unassigned", dash2)
-
         # Reassign via /assign wakes the new assignee and rejects assignee == checker
-        st, _, raw = hog.request(
-            "POST",
-            "/v1/tickets",
-            json_body={"project": "api", "title": "Reassignable", "assignee": "dev", "checker": "reviewer"},
-            headers={"X-Hogman-Peer-Id": DEV_PEER},
-        )
-        self.assertEqual(st, 201, raw)
-        ra_ref = json.loads(raw)["ref"]
-
         st, _, _ = hog.request(
             "POST",
-            f"/v1/tickets/{ra_ref}/assign",
+            "/v1/tickets/T-1/assign",
             json_body={"assignee": "reviewer"},
             headers={"X-Hogman-Peer-Id": DEV_PEER},
         )
-        self.assertEqual(st, 400)  # assignee == existing checker rejected
+        self.assertEqual(st, 400)
 
         st, _, raw = hog.request(
             "POST",
-            f"/v1/tickets/{ra_ref}/assign",
+            "/v1/tickets/T-1/assign",
             json_body={"assignee": "deployer", "reason": "Handoff to deployer"},
             headers={"X-Hogman-Peer-Id": DEV_PEER},
         )
@@ -947,10 +724,20 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         self.assertEqual(reassigned["wakes"][0]["target"], "deployer")
         self.assertEqual(reassigned["wakes"][0]["status"], "sent")
 
-        # Cannot assign a canceled ticket (409)
+        # Cancel advances state-version and blocks further assignment (409)
         st, _, _ = hog.request(
             "POST",
-            "/v1/tickets/T-2/assign",
+            "/v1/tickets/T-1/cancel",
+            json_body={"reason": "Done testing"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 200)
+        st, _, v3_raw = hog.request("GET", "/v1/state-version", headers={"X-Hogman-Peer-Id": DEV_PEER})
+        self.assertNotEqual(ver2, json.loads(v3_raw)["version"])
+
+        st, _, _ = hog.request(
+            "POST",
+            "/v1/tickets/T-1/assign",
             json_body={"assignee": "deployer"},
             headers={"X-Hogman-Peer-Id": DEV_PEER},
         )
@@ -959,8 +746,6 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
 
 class TestHogmanWakeWatcher(unittest.TestCase):
     def test_pinned_sender_disjoint_ownership_and_subprocess_delete_after_exec(self) -> None:
-        import base64
-
         cfg = WatchConfig(pen=PEN, expected_sender_peer_id=HOST_PEER, handle="dev")
         deleted: list[tuple[str, str]] = []
         handled: list[dict[str, Any]] = []
@@ -1002,7 +787,7 @@ class TestHogmanWakeWatcher(unittest.TestCase):
                 env["text"] = payload_str
             return json.dumps(env)
 
-        # Untrusted sender, wrong pen, non-direct lane (shout), or legacy pre-4C-2 shape -> dropped, never deleted
+        # Untrusted sender, wrong pen, or non-direct lane (shout) -> dropped, never deleted
         self.assertIsNone(
             parse_hogman_wake_line(_make_line(sender=ROGUE_PEER), expected_sender_peer_id=HOST_PEER, expected_pen=PEN)
         )
@@ -1012,7 +797,6 @@ class TestHogmanWakeWatcher(unittest.TestCase):
         self.assertIsNone(
             parse_hogman_wake_line(_make_line(lane="shout"), expected_sender_peer_id=HOST_PEER, expected_pen=PEN)
         )
-        # payload_b64 fallback decodes cleanly when text is absent
         b64_wake = parse_hogman_wake_line(_make_line(use_b64=True), expected_sender_peer_id=HOST_PEER, expected_pen=PEN)
         self.assertIsNotNone(b64_wake)
         assert b64_wake is not None
@@ -1126,8 +910,6 @@ class TestHogmanWakeWatcher(unittest.TestCase):
             self.assertNotIn(MSG_2, del_calls[0])
 
     def test_wake_hook_fallback_and_explicit_handle_allowlist(self) -> None:
-        from penhq.store import WakeIntent
-
         with tempfile.TemporaryDirectory(prefix="penhq-hook-test-") as tmp:
             root = Path(tmp)
             api_sock = root / "api.sock"
@@ -1219,22 +1001,7 @@ class TestHogmanWakeWatcher(unittest.TestCase):
                 self.assertEqual(r_rev["hook_status"], "sent")
                 self.assertEqual(len(sent_wakes), 2)
 
-                # 3. DND suppresses BOTH PO Box and wake hook when non-urgent
-                store.upsert_org_member(handle="cloud-bot", kind="agent", role="worker", summary="Cloud bot")
-                store.set_dnd(handle="cloud-bot", enabled=True, duration_minutes=30)
-                calls_before_dnd = len(hook_log.read_text(encoding="utf-8").splitlines())
-                r_dnd = explicit_disp.dispatch_one(
-                    WakeIntent(
-                        target_handle="cloud-bot",
-                        reason="mention",
-                        project_slug="core",
-                        summary="Non-urgent ping",
-                    )
-                )
-                self.assertEqual(r_dnd["status"], "dnd_deferred")
-                self.assertEqual(len(hook_log.read_text(encoding="utf-8").splitlines()), calls_before_dnd)
-
-                # 4. rc == 3 from hogman-webhook fire maps cleanly to hook_rate_limited
+                # 3. rc == 3 from hogman-webhook fire maps cleanly to hook_rate_limited
                 hook_rc_file.write_text("3", encoding="utf-8")
                 r_rl = explicit_disp.dispatch_one(
                     WakeIntent(
@@ -1248,8 +1015,8 @@ class TestHogmanWakeWatcher(unittest.TestCase):
                 self.assertEqual(r_rl["status"], "hook_rate_limited")
                 self.assertEqual(r_rl["hook_status"], "rate_limited")
 
-                # 5. When PO Box succeeds (delivered > 0) AND explicit wake hook fails (rc=1),
-                #    status remains "sent" while hook_err is preserved in store.list_wakes() for observability.
+                # 4. When PO Box succeeds (delivered > 0) AND explicit wake hook fails (rc=1),
+                #    status remains "sent" while hook_err is preserved in store.list_recent_wakes() for observability.
                 hook_rc_file.write_text("1", encoding="utf-8")
                 r_partial = explicit_disp.dispatch_one(
                     WakeIntent(
@@ -1280,11 +1047,6 @@ class TestHogmanWakeWatcher(unittest.TestCase):
                 mock_api.server_close()
 
     def test_resolve_hogman_bin_honors_hogman_bin_env_precedence(self) -> None:
-        import os
-        from unittest import mock
-
-        from penhq.hogman import resolve_hogman_bin
-
         with mock.patch.dict(
             os.environ,
             {"PENHQ_HOGMAN_BIN": "/custom/penhq-hogman", "HOGMAN_BIN": "/opt/hogman/bin/hogman"},

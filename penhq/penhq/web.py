@@ -1,4 +1,4 @@
-"""Zero-login HTML Web UI for Pen HQ (authenticated by Hogman identity headers)."""
+"""Zero-login read-only HTML Web UI for Pen HQ (authenticated by Hogman identity headers)."""
 
 from __future__ import annotations
 
@@ -36,15 +36,13 @@ h2 { font-size: 1.15rem; margin-top: 28px; border-bottom: 1px solid var(--border
   background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
   padding: 14px 16px; margin-bottom: 12px;
 }
-.card.human { border-color: var(--accent); }
 .badge {
   display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem;
   font-weight: 600; background: #262c3a; color: var(--text); margin-right: 6px;
 }
 .b-open { background: #1e3a5f; color: #7dd3fc; }
-.b-claimed { background: #14532d; color: #86efac; }
+.b-in_progress { background: #14532d; color: #86efac; }
 .b-in_review { background: #422006; color: #fde047; }
-.b-blocked_human { background: #7c2d12; color: #fdba74; }
 .b-done { background: #1f2937; color: #9ca3af; }
 .b-urgent { background: #7f1d1d; color: #fca5a5; }
 .b-high { background: #78350f; color: #fcd34d; }
@@ -58,7 +56,7 @@ pre {
   padding: 12px; overflow-x: auto; white-space: pre-wrap; font-size: 0.88rem;
 }
 form.inline { display: inline-flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
-input[type="text"], textarea {
+input[type="text"] {
   background: #0b0d12; color: var(--text); border: 1px solid var(--border);
   border-radius: 6px; padding: 6px 10px; font: inherit;
 }
@@ -66,7 +64,6 @@ button {
   background: var(--accent); color: #111; border: none; border-radius: 6px;
   padding: 6px 12px; font-weight: 600; cursor: pointer;
 }
-button.secondary { background: #2d3548; color: var(--text); }
 """
 
 
@@ -174,50 +171,21 @@ def _fmt_handle(handle: str | None) -> str:
     return f"@{escape(handle)}"
 
 
-def _render_approval_form(ticket: dict[str, Any]) -> str:
-    ref = escape(ticket["ref"])
-    opts = ticket.get("options") or ["approve", "reject"]
-    btns = "".join(f'<button type="submit" name="option" value="{escape(opt)}">{escape(opt)}</button>' for opt in opts)
-    return (
-        f'<form class="inline" method="post" action="/ui/tickets/{ref}/approve">'
-        f'<input type="text" name="notes_md" placeholder="Optional note..." size="32">'
-        f"{btns}</form>"
-    )
-
-
 def render_dashboard(
     *,
     caller: CallerIdentity,
-    caller_is_human: bool,
     pen: str,
     projects: list[dict[str, Any]],
     open_tickets: list[dict[str, Any]],
     recent_wakes: list[dict[str, Any]],
     state_version: str = "",
 ) -> bytes:
-    human_tickets = [t for t in open_tickets if t["status"] == "blocked_human"]
-    parts: list[str] = ["<h1>Pen HQ Dashboard</h1>"]
-
-    if human_tickets:
-        parts.append("<h2>Waiting on Human Decision</h2>")
-        for t in human_tickets:
-            form_html = _render_approval_form(t) if caller_is_human else '<div class="meta">Awaiting human owner.</div>'
-            parts.append(
-                f'<div class="card human">'
-                f"<div>{_status_badge(t['status'])}{_prio_badge(t['priority'])}"
-                f'<a href="/tickets/{escape(t["ref"])}"><strong>{escape(t["ref"])}</strong>: {escape(t["title"])}</a></div>'
-                f'<div class="meta">Project: <a href="/projects/{escape(t["project"])}">{escape(t["project"])}</a> '
-                f"· Requested by @{escape(t['requester'])} · Assigned to {_fmt_handle(t['assignee'])}</div>"
-                f"{form_html}</div>"
-            )
-
-    parts.append("<h2>Active Tickets &amp; Handoffs</h2>")
+    parts: list[str] = ["<h1>Pen HQ Dashboard</h1>", "<h2>Active Tickets &amp; Handoffs</h2>"]
     if not open_tickets:
         parts.append('<div class="card meta">No open tickets.</div>')
     else:
         rows: list[str] = []
         for t in open_tickets:
-            blocked = ", ".join(t["blocked_by"]) if t["blocked_by"] else "-"
             rows.append(
                 "<tr>"
                 f'<td class="nowrap"><a href="/tickets/{escape(t["ref"])}"><strong>{escape(t["ref"])}</strong></a></td>'
@@ -226,12 +194,11 @@ def render_dashboard(
                 f"<td>{escape(t['title'])}</td>"
                 f"<td>@{escape(t['requester'])} &rarr; {_fmt_handle(t['assignee'])}</td>"
                 f"<td>{escape('@' + t['checker'] if t['checker'] else '-')}</td>"
-                f"<td>{escape(blocked)}</td>"
                 "</tr>"
             )
         parts.append(
             "<table><thead><tr><th>Ref</th><th>Project</th><th>Status</th><th>Title</th>"
-            "<th>Handoff</th><th>Checker</th><th>Blocked By</th></tr></thead>"
+            "<th>Handoff</th><th>Checker</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
 
@@ -248,7 +215,7 @@ def render_dashboard(
                 f'<h3><a href="/projects/{escape(p["slug"])}">{escape(p["name"])}</a> '
                 f'<span class="meta">({escape(p["slug"])})</span></h3>'
                 f"<p>{escape(p['purpose'])}</p>"
-                f'<div class="meta">Open tickets: {total_open} · Brief v{p["brief_version"]} · Log #{p["latest_log_seq"]}</div>'
+                f'<div class="meta">Open tickets: {total_open} · Log #{p["latest_log_seq"]}</div>'
                 f"</div>"
             )
         parts.append(f'<div class="grid">{"".join(cards)}</div>')
@@ -286,7 +253,6 @@ def render_org(
             or "(offline/overlay only)"
         )
         caps = ", ".join(m["capabilities"]) or "-"
-        dnd_txt = f"DND until {m['dnd']['until']}" if m["dnd"]["active"] else "ready"
         rows.append(
             "<tr>"
             f"<td><strong>@{escape(m['handle'])}</strong></td>"
@@ -294,14 +260,13 @@ def render_org(
             f"<td>{escape(m['summary'] or '-')}</td>"
             f"<td>{escape(caps)}</td>"
             f"<td>{escape(devs)}</td>"
-            f"<td>{escape(dnd_txt)}</td>"
             "</tr>"
         )
     body = (
         "<h1>Team &amp; Pen Directory</h1>"
         '<p class="meta">Live Hogman pen members merged with Pen HQ roles and capabilities.</p>'
         "<table><thead><tr><th>Handle</th><th>Kind / Role</th><th>Summary</th>"
-        "<th>Capabilities</th><th>Hogman Devices</th><th>Status</th></tr></thead>"
+        "<th>Capabilities</th><th>Hogman Devices</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
     )
     return _page("Team & Org", caller, pen, body, state_version=state_version)
@@ -312,11 +277,11 @@ def render_project(
 ) -> bytes:
     p = brief["project"]
     parts = [
-        f'<h1>{escape(p["name"])} <span class="meta">({escape(p["slug"])}, brief v{p["brief_version"]})</span></h1>',
+        f'<h1>{escape(p["name"])} <span class="meta">({escape(p["slug"])})</span></h1>',
         f"<p>{escape(p['purpose'])}</p>",
     ]
     if p["brief_md"]:
-        parts.append(f"<h2>Living Brief</h2><pre>{escape(p['brief_md'])}</pre>")
+        parts.append(f"<h2>Brief</h2><pre>{escape(p['brief_md'])}</pre>")
 
     parts.append("<h2>Open Tickets</h2>")
     if not brief["open_tickets"]:
@@ -351,7 +316,7 @@ def render_project(
                 else ""
             )
             parts.append(
-                f'<div class="card"><div class="meta">#{e["seq"]} [{escape(e["kind"])}] by @{escape(e["author"])} '
+                f'<div class="card"><div class="meta">#{e["seq"]} by @{escape(e["author"])} '
                 f"at {escape(e['created_at'])}{t_link}</div><pre>{escape(e['body_md'])}</pre></div>"
             )
     return _page(p["name"], caller, pen, "\n".join(parts), state_version=state_version)
@@ -360,7 +325,6 @@ def render_project(
 def render_ticket(
     *,
     caller: CallerIdentity,
-    caller_is_human: bool,
     pen: str,
     ticket: dict[str, Any],
     state_version: str = "",
@@ -368,28 +332,13 @@ def render_ticket(
     parts = [
         f"<h1>{escape(ticket['ref'])}: {escape(ticket['title'])}</h1>",
         f"<div>{_status_badge(ticket['status'])}{_prio_badge(ticket['priority'])}"
-        f'<span class="badge">{escape(ticket["kind"])}</span>'
         f'<span class="meta">Project: <a href="/projects/{escape(ticket["project"])}">{escape(ticket["project"])}</a> '
         f"· v{ticket['version']}</span></div>",
         f'<p class="meta">Requester: @{escape(ticket["requester"])} · Assignee: {_fmt_handle(ticket["assignee"])} '
         f"· Checker: {escape('@' + ticket['checker'] if ticket['checker'] else 'none')}</p>",
     ]
-    if ticket["depends_on"]:
-        parts.append(
-            f'<p class="meta">Depends on: {escape(", ".join(ticket["depends_on"]))} '
-            f"(unmet: {escape(', '.join(ticket['blocked_by']) or 'none')})</p>"
-        )
     if ticket["body_md"]:
         parts.append(f"<pre>{escape(ticket['body_md'])}</pre>")
-    if ticket["status"] == "blocked_human" and caller_is_human:
-        parts.append(f'<div class="card human"><h3>Human Decision Required</h3>{_render_approval_form(ticket)}</div>')
-    if ticket.get("artifacts"):
-        items = "".join(
-            f'<li><a href="/v1/artifacts/{escape(a["id"])}">{escape(a["filename"])}</a> '
-            f"({a['byte_len']} B, sha256={escape(a['sha256'][:12])})</li>"
-            for a in ticket["artifacts"]
-        )
-        parts.append(f"<h2>Artifacts</h2><ul>{items}</ul>")
 
     parts.append("<h2>Timeline</h2>")
     for ev in ticket.get("events") or []:

@@ -523,15 +523,6 @@ class HogmanWakeDispatcher:
             "urgent": bool(intent.urgent),
             "summary": intent.summary[:240],
         }
-        if not intent.urgent and self.store.is_dnd_active(target):
-            self.store.record_wake(
-                intent=intent,
-                payload=payload,
-                delivered_peers=0,
-                status="dnd_deferred",
-                error=None,
-            )
-            return {"target": target, "status": "dnd_deferred", "delivered_peers": 0}
 
         delivered = 0
         last_err: str | None = None

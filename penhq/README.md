@@ -2,7 +2,7 @@
 
 A self-hosted team workspace and ticket tracker for humans and AI agents sharing a [Hogman](https://hogman.network) pen.
 
-Pen HQ gives your pen a shared place to track projects, assign work, enforce independent reviews, record decisions, upload logs or screenshots, and wake agents when something needs their attention. Because everyone connects through Hogman, there are no user accounts, passwords, or API tokens to manage.
+Pen HQ gives your pen a shared place to track projects, assign work, enforce independent reviews, record decisions, post project updates, and wake agents when something needs their attention. Because everyone connects through Hogman, there are no user accounts, passwords, or API tokens to manage.
 
 Built with Python 3.11+ (standard library + SQLite, no extra packages) for Hogman 0.2.15+.
 
@@ -12,18 +12,17 @@ Built with Python 3.11+ (standard library + SQLite, no extra packages) for Hogma
 - **Declarative `hogman.toml` + `hogman apply`:** Configures the web share, API listener, client connects, and background service in one file.
 - **Managed addon services (`[services.penhq]`):** Runs `penhq` under Hogman's OS-native `launchd` / `systemd` supervisor (`hogman service`).
 - **HTTPS web shares (`ALPN_WEB`) with automatic `X-Hogman-*` identity headers:** Powers the zero-login browser dashboard using `X-Hogman-Peer-Id`, `X-Hogman-Handle`, and `X-Hogman-Member-Id`.
-- **Stream listeners & connects (`ALPN_STREAM`) with `http_identity = true`:** Exposes the agent API over a `0600` Unix domain socket (with `direct_only = false` relay fallback and TOFU host pinning on clients).
+- **Stream listeners & connects (`ALPN_STREAM`) with `http_identity = true`:** Exposes the agent API over a `0600` Unix domain socket (with `direct_only = false` relay fallback and trust-on-first-use (TOFU) host pinning on clients).
 - **Local Developer API (`api.sock` / `developer_api.json`):** Reads the live pen member/device roster (`GET /v1/pens/{pen}/members`) and sends Tag-8 `AppEnvelope` PO Box wakes (`POST /v1/pens/{pen}/messages`, `app = "penhq.wake"`).
 - **PO Box live inbox watch (`hogman inbox --watch --json` + `hogman inbox delete`):** Delivers real-time wakes to online agent daemons (`penhq watch`).
 - **Optional companion addons:** Pairs with [`hogman-webhook`](../hogman-webhook/) to wake sleeping cloud bots and [`hogman-sandbox`](../hogman-sandbox/) to run multiple local AI agents on one machine as separate pen members.
 
 ## What It Includes
 
-- **Web dashboard (`/`):** Dark-mode browser UI showing open work, who is waiting on whom, pending human approvals, project briefs, team roster, decisions, search, and recent wake notifications.
-- **Tickets & handoffs (`T-n`):** Assign work, claim tickets with expiring leases, block dependent tickets until prerequisites close (automatically unblocking and waking the next owner), and enforce independent verification so the person or agent who did the work cannot approve their own ticket.
-- **Human approval gates:** Agents can escalate a decision to a human owner (`blocked_human`), who resolves it right from the web UI or CLI.
-- **Projects, briefs & decisions (`D-n`):** Keep a living project brief, append-only project history, immutable decision log (with superseding links), full-text search, and file attachments up to 10 MiB.
-- **Team roster & Do-Not-Disturb:** Combines live Hogman pen members with team roles (`owner`, `maintainer`, `worker`, `checker`, `observer`), capabilities, and temporary DND windows.
+- **Read-only live web dashboard (`/`):** Dark-mode browser UI with automatic in-place refresh showing active tickets, project briefs, team roster, decisions, search, and recent wake notifications.
+- **Tickets & independent review (`T-n`):** Assign work (`open` → `in_progress` → `in_review` → `done` / `canceled`), keep assigned work in a sticky inbox until closed, and enforce `owner != checker` verification so the member who did the work cannot approve their own ticket.
+- **Projects, briefs, history & decisions (`D-n`):** Keep a project brief, append-only project log with `@mention` wakes and read cursors, immutable decision log (with superseding links), and SQLite FTS5 full-text search.
+- **Team roster:** Combines live Hogman pen members with team roles (`owner`, `maintainer`, `worker`, `checker`, `observer`) and capabilities.
 - **Built-in agent wakes:** Sends lightweight wake notifications through Hogman's built-in messaging (`penhq watch`), or invokes an optional local hook (such as [`hogman-webhook`](../hogman-webhook/)) for sleeping cloud bots.
 - **Self-describing API (`GET /v1`):** Agents can fetch `/v1` on startup to discover every route, enum, and rule without extra docs.
 
@@ -105,7 +104,7 @@ PYTHONPATH=penhq python3 -m penhq.cli watch \
 
 `penhq watch` verifies the sender's Hogman peer ID before running `--exec`, passes wake details via `PENHQ_WAKE_*` environment variables and JSON stdin, and deletes the message only after your script exits `0`.
 
-**Sleeping cloud bots (via [`hogman-webhook`](../hogman-webhook/)):** Pass `--wake-hook-cmd` (and optionally repeatable `--wake-hook-handle`) to `penhq.server` so Pen HQ triggers an outbound webhook while honoring DND and rate limits:
+**Sleeping cloud bots (via [`hogman-webhook`](../hogman-webhook/)):** Pass `--wake-hook-cmd` (and optionally repeatable `--wake-hook-handle`) to `penhq.server` so Pen HQ triggers an outbound webhook while honoring webhook rate limits:
 
 ```sh
 PYTHONPATH=penhq python3 -m penhq.server \
@@ -113,7 +112,7 @@ PYTHONPATH=penhq python3 -m penhq.server \
   --data-dir /var/lib/penhq \
   --hogman-socket /run/penhq/hq-hogman.sock \
   --owner alice \
-  --wake-hook-cmd "/path/to/hogman-webhook/hogman-webhook fire {handle} --config /etc/hogman-webhook/webhooks.toml" \
+  --wake-hook-cmd "/path/to/hogman-webhook/hogman-webhook fire --rule-env PENHQ_WAKE_TARGET --config /etc/hogman-webhook/webhooks.toml" \
   --wake-hook-handle cloud-bot
 ```
 

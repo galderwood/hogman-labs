@@ -12,7 +12,6 @@ Security & Transport Model:
 - `--local-socket` (0600 UDS in 0700 dir):
   Verifies `getpeereid` / `SO_PEERCRED` UID == server UID, unconditionally IGNORES all
   `X-Hogman-*` headers, and authenticates as host local admin (zero bearer tokens).
-- Browser UI mutations enforce strict same-origin (`Sec-Fetch-Site: same-origin` or matching Host).
 """
 
 from __future__ import annotations
@@ -44,12 +43,9 @@ from penhq.hogman import (
     resolve_hogman_caller,
 )
 from penhq.store import (
-    MAX_ARTIFACT_BYTES,
     VALID_KINDS,
-    VALID_LOG_KINDS,
     VALID_ORG_ROLES,
     VALID_PRIORITIES,
-    VALID_TICKET_KINDS,
     VALID_TICKET_STATUSES,
     VALID_VERDICTS,
     ConflictError,
@@ -130,7 +126,6 @@ class PenHQApp:
         dispatcher: HogmanWakeDispatcher,
         owner_handles: frozenset[str] = frozenset(),
         local_admin_handle: str = "admin",
-        stale_sweep_interval_s: float = 30.0,
     ) -> None:
         if not is_valid_pen_slug(pen):
             raise ValueError(f"Invalid pen slug: {pen!r}")
@@ -140,34 +135,6 @@ class PenHQApp:
         self.dispatcher = dispatcher
         self.owner_handles = frozenset(clean_handle(h) for h in owner_handles)
         self.local_admin_handle = clean_handle(local_admin_handle)
-        self.stale_sweep_interval_s = max(1.0, float(stale_sweep_interval_s))
-        self._stop_event = threading.Event()
-        self._watchdog_thread: threading.Thread | None = None
-
-    def start_watchdog(self) -> None:
-        if self._watchdog_thread is not None:
-            return
-        self._watchdog_thread = threading.Thread(
-            target=self._run_watchdog,
-            name="penhq-stale-watchdog",
-            daemon=True,
-        )
-        self._watchdog_thread.start()
-
-    def stop_watchdog(self) -> None:
-        self._stop_event.set()
-        if self._watchdog_thread is not None:
-            self._watchdog_thread.join(timeout=3.0)
-            self._watchdog_thread = None
-
-    def _run_watchdog(self) -> None:
-        while not self._stop_event.wait(self.stale_sweep_interval_s):
-            try:
-                intents = self.store.sweep_stale_tickets()
-                if intents:
-                    self.dispatcher.dispatch_all(intents)
-            except Exception:
-                logger.exception("Stale-ticket watchdog tick failed")
 
     def merged_org_members(self) -> list[dict[str, Any]]:
         live_peers = self.directory.list_members()
@@ -198,7 +165,6 @@ class PenHQApp:
                     "summary": org["summary"] if org else "",
                     "capabilities": org["capabilities"] if org else [],
                     "projects": org["projects"] if org else ["*"],
-                    "dnd": org["dnd"] if org else {"active": False, "until": None, "reason": None},
                 }
             )
         return merged
@@ -223,24 +189,16 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
         "enums": {
             "org_kinds": sorted(VALID_KINDS),
             "org_roles": sorted(VALID_ORG_ROLES),
-            "ticket_kinds": sorted(VALID_TICKET_KINDS),
             "ticket_statuses": sorted(VALID_TICKET_STATUSES),
             "priorities": sorted(VALID_PRIORITIES),
             "verdicts": sorted(VALID_VERDICTS),
-            "log_kinds": sorted(VALID_LOG_KINDS),
         },
         "rules": {
-            "dependencies": "Tickets with non-empty blocked_by fail closed (409 Conflict) on /claim, /submit, and /done.",
+            "assignee_required": "POST /v1/tickets requires an assignee so work cannot become orphaned.",
             "submit_summary": "POST /v1/tickets/{ref}/submit requires a non-empty summary_md (400 ValidationError).",
             "owner_neq_checker": "Ticket assignee, claimant, or same peer_id cannot verify their own ticket (403 Forbidden).",
             "verify_transitions": {"pass": "done", "reject": "open"},
-            "human_approval": "Only human/owner members can resolve blocked_human tickets via /approve (403 Forbidden).",
             "optimistic_cas": "Pass expected_version on ticket mutations to detect concurrent edits (409 Conflict with error.current).",
-            "stale_reminders": (
-                "Expired claimed leases return to open with a lease_expired wake; untouched in_review tickets send "
-                "one ticket_stale reminder to the checker after stale_after_s. Unclaimed open backlog tickets do not "
-                "fire stale wakes."
-            ),
         },
         "routes": [
             {"method": "GET", "path": "/healthz", "summary": "Unauthenticated liveness check."},
@@ -250,7 +208,7 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
                 "summary": "Machine-readable API index, enums, and rules (alias: /v1/help).",
             },
             {"method": "GET", "path": "/v1/whoami", "summary": "Verified Hogman caller identity and org profile."},
-            {"method": "GET", "path": "/v1/org", "summary": "Live Hogman pen members merged with org roles/DND."},
+            {"method": "GET", "path": "/v1/org", "summary": "Live Hogman pen members merged with org roles."},
             {
                 "method": "PUT",
                 "path": "/v1/org/members/{handle}",
@@ -258,24 +216,17 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
                 "body": ["kind", "role", "summary", "capabilities", "projects"],
             },
             {
-                "method": "POST",
-                "path": "/v1/me/dnd",
-                "summary": "Enable or clear finite Do-Not-Disturb wake deferral (1..240 min).",
-                "body": ["enabled", "duration_minutes", "reason"],
-            },
-            {
                 "method": "GET",
                 "path": "/v1/inbox",
                 "summary": (
-                    "Sticky work inbox returning assigned_tickets, review_requests, human_approvals, "
-                    "waiting_on_others, unread_log_mentions, and counts.{assigned,reviews,human_approvals,waiting_on_others,unread_mentions}."
+                    "Sticky work inbox returning assigned_tickets, review_requests, "
+                    "waiting_on_others, unread_log_mentions, and counts.{assigned,reviews,waiting_on_others,unread_mentions}."
                 ),
                 "query": ["project"],
                 "response_fields": [
                     "handle",
                     "assigned_tickets",
                     "review_requests",
-                    "human_approvals",
                     "waiting_on_others",
                     "unread_log_mentions",
                     "counts",
@@ -309,12 +260,12 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
             {
                 "method": "GET",
                 "path": "/v1/projects/{slug}/brief",
-                "summary": "Living project brief, roster, open tickets, active decisions, and recent history (supports ETag/304).",
+                "summary": "Project brief, roster, open tickets, active decisions, and recent history.",
             },
             {
                 "method": "PATCH",
                 "path": "/v1/projects/{slug}/brief",
-                "summary": "Update project metadata or living brief.",
+                "summary": "Update project metadata or brief.",
                 "body": ["name", "purpose", "brief_md", "repo_urls"],
             },
             {
@@ -328,24 +279,13 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
                 "path": "/v1/projects/{slug}/log",
                 "summary": "Append project history entry and wake `to` recipients.",
                 "required": ["body_md"],
-                "body": ["body_md", "kind", "to", "ticket_ref"],
+                "body": ["body_md", "to", "ticket_ref"],
             },
             {
                 "method": "POST",
                 "path": "/v1/projects/{slug}/ack",
                 "summary": "Advance caller read cursor for project log mentions.",
                 "body": ["read_seq"],
-            },
-            {
-                "method": "POST",
-                "path": "/v1/projects/{slug}/artifacts",
-                "summary": "Upload raw binary artifact (<=10 MiB); set X-Artifact-Filename and Content-Type headers.",
-                "query": ["ticket"],
-            },
-            {
-                "method": "GET",
-                "path": "/v1/artifacts/{id}",
-                "summary": "Download artifact bytes (returns X-Artifact-Sha256).",
             },
             {
                 "method": "GET",
@@ -369,51 +309,28 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
             {
                 "method": "POST",
                 "path": "/v1/tickets",
-                "summary": "Create a ticket (T-n) and wake assignee if unblocked.",
-                "required": ["project", "title"],
-                "body": [
-                    "project",
-                    "title",
-                    "kind",
-                    "body_md",
-                    "priority",
-                    "assignee",
-                    "checker",
-                    "depends_on",
-                    "options",
-                    "stale_after_s",
-                ],
+                "summary": "Create a ticket (T-n) and wake assignee.",
+                "required": ["project", "title", "assignee"],
+                "body": ["project", "title", "body_md", "priority", "assignee", "checker"],
             },
-            {"method": "GET", "path": "/v1/tickets/{ref}", "summary": "Inspect a ticket with events and artifacts."},
+            {"method": "GET", "path": "/v1/tickets/{ref}", "summary": "Inspect a ticket with events."},
             {
                 "method": "POST",
                 "path": "/v1/tickets/{ref}/assign",
-                "summary": "Assign or reassign an open/claimed/in_review ticket (and optional checker) and wake the assignee.",
+                "summary": "Assign or reassign a ticket (and optional checker) and wake the assignee.",
                 "required": ["assignee"],
                 "body": ["assignee", "checker", "reason", "expected_version"],
             },
             {
                 "method": "POST",
                 "path": "/v1/tickets/{ref}/claim",
-                "summary": "Claim an open/expired ticket with a timed lease (409 if blocked_by non-empty).",
-                "body": ["lease_s", "expected_version"],
-            },
-            {
-                "method": "POST",
-                "path": "/v1/tickets/{ref}/heartbeat",
-                "summary": "Extend an active claim lease.",
-                "body": ["lease_s"],
-            },
-            {
-                "method": "POST",
-                "path": "/v1/tickets/{ref}/release",
-                "summary": "Release claim back to open (optionally reassigning).",
-                "body": ["reassign_to", "reason", "expected_version"],
+                "summary": "Claim an open ticket (-> in_progress).",
+                "body": ["expected_version"],
             },
             {
                 "method": "POST",
                 "path": "/v1/tickets/{ref}/submit",
-                "summary": "Submit work for independent review -> in_review and wake checker (409 if blocked_by non-empty).",
+                "summary": "Submit work for independent review (-> in_review) and wake checker.",
                 "required": ["summary_md"],
                 "body": ["summary_md", "checker", "expected_version"],
             },
@@ -427,28 +344,14 @@ def _build_api_index(app: PenHQApp, caller: CallerIdentity, is_owner: bool) -> d
             {
                 "method": "POST",
                 "path": "/v1/tickets/{ref}/done",
-                "summary": "Close ticket without a designated checker (409 if blocked_by non-empty, 403 if checker assigned).",
+                "summary": "Close ticket without a designated checker (403 if checker assigned).",
                 "body": ["resolution_md", "expected_version"],
             },
             {
                 "method": "POST",
                 "path": "/v1/tickets/{ref}/cancel",
-                "summary": "Cancel an open ticket.",
+                "summary": "Cancel an active ticket.",
                 "body": ["reason", "expected_version"],
-            },
-            {
-                "method": "POST",
-                "path": "/v1/tickets/{ref}/escalate",
-                "summary": "Escalate ticket to a human -> blocked_human.",
-                "required": ["human_handle", "reason_md"],
-                "body": ["human_handle", "reason_md", "options", "expected_version"],
-            },
-            {
-                "method": "POST",
-                "path": "/v1/tickets/{ref}/approve",
-                "summary": "Human/owner resolution for a blocked_human ticket.",
-                "required": ["option"],
-                "body": ["option", "notes_md", "reopen_to", "expected_version"],
             },
             {
                 "method": "POST",
@@ -563,27 +466,6 @@ def _make_handler(
             except PermissionError as exc:
                 raise ForbiddenError(str(exc)) from exc
 
-        def _check_same_origin(self) -> None:
-            sec_fetch = str(self.headers.get("Sec-Fetch-Site", "")).strip().lower()
-            if sec_fetch:
-                if sec_fetch not in ("same-origin", "none"):
-                    raise ForbiddenError("Cross-site UI mutation rejected")
-                return
-            origin = str(self.headers.get("Origin", "")).strip()
-            referer = str(self.headers.get("Referer", "")).strip()
-            source_url = origin or referer
-            if not source_url:
-                raise ForbiddenError("Missing Sec-Fetch-Site and Origin/Referer on UI mutation")
-            if listener_mode == "hogman":
-                # hogman-hostd rewrites upstream Host to 127.0.0.1:<port> and injects trusted X-Forwarded-Host.
-                forwarded_host = str(self.headers.get("X-Forwarded-Host", "")).strip().lower()
-                expected_host = forwarded_host or str(self.headers.get("Host", "")).strip().lower()
-            else:
-                expected_host = str(self.headers.get("Host", "")).strip().lower()
-            origin_host = (urlparse(source_url).netloc or "").lower()
-            if not expected_host or origin_host != expected_host:
-                raise ForbiddenError("Origin mismatch on UI mutation")
-
         def _dispatch(self, method: str) -> None:
             parsed = urlparse(self.path)
             path = unquote(parsed.path).rstrip("/") or "/"
@@ -602,13 +484,9 @@ def _make_handler(
                         return
                     raise
 
-                # ---------------- Web UI routes ----------------
+                # ---------------- Web UI routes (read-only) ----------------
                 if method == "GET" and path != "/v1" and not path.startswith("/v1/"):
                     self._handle_ui_get(path, qs, caller)
-                    return
-                if method == "POST" and path.startswith("/ui/"):
-                    self._check_same_origin()
-                    self._handle_ui_post(path, caller)
                     return
 
                 # ---------------- REST API /v1/* ----------------
@@ -626,12 +504,10 @@ def _make_handler(
             if path == "/ui/live.js":
                 self._send_bytes(200, LIVE_JS, content_type="application/javascript; charset=utf-8")
                 return
-            is_human = app.caller_is_human_or_owner(caller)
             state_ver = app.store.get_state_version()
             if path == "/":
                 html_bytes = render_dashboard(
                     caller=caller,
-                    caller_is_human=is_human,
                     pen=app.pen,
                     projects=app.store.list_projects(),
                     open_tickets=app.store.list_tickets(include_closed=False),
@@ -663,39 +539,10 @@ def _make_handler(
             if path.startswith("/tickets/"):
                 ref = path[len("/tickets/") :]
                 ticket = app.store.get_ticket(ref)
-                html_bytes = render_ticket(
-                    caller=caller, caller_is_human=is_human, pen=app.pen, ticket=ticket, state_version=state_ver
-                )
+                html_bytes = render_ticket(caller=caller, pen=app.pen, ticket=ticket, state_version=state_ver)
                 self._send_bytes(200, html_bytes, content_type="text/html; charset=utf-8")
                 return
             self._send_error_json(404, "not_found", "Page not found")
-
-        def _handle_ui_post(self, path: str, caller: CallerIdentity) -> None:
-            segs = [s for s in path.split("/") if s]
-            # POST /ui/tickets/{ref}/approve
-            if len(segs) == 4 and segs[0] == "ui" and segs[1] == "tickets" and segs[3] == "approve":
-                ref = segs[2]
-                raw = self._read_body(16384).decode("utf-8", errors="replace")
-                form = parse_qs(raw)
-                option = (form.get("option") or [""])[0]
-                notes = (form.get("notes_md") or [""])[0]
-                ticket, intents = app.store.resolve_human_decision(
-                    ref=ref,
-                    actor=caller.handle,
-                    actor_peer_id=caller.peer_id,
-                    actor_is_human_or_owner=app.caller_is_human_or_owner(caller),
-                    option=option,
-                    notes_md=notes,
-                )
-                app.dispatcher.dispatch_all(intents)
-                self._send_bytes(
-                    303,
-                    b"",
-                    content_type="text/plain",
-                    extra_headers={"Location": f"/tickets/{ticket['ref']}"},
-                )
-                return
-            self._send_error_json(404, "not_found", "Unknown UI action")
 
         def _handle_api(self, method: str, path: str, qs: dict[str, list[str]], caller: CallerIdentity) -> None:
             segs = [s for s in path.split("/") if s]
@@ -756,18 +603,6 @@ def _make_handler(
                 self._send_json(200, updated)
                 return
 
-            # POST /v1/me/dnd
-            if method == "POST" and segs == ["v1", "me", "dnd"]:
-                body = self._read_json()
-                updated = app.store.set_dnd(
-                    handle=caller.handle,
-                    enabled=bool(body.get("enabled", True)),
-                    duration_minutes=int(body.get("duration_minutes", 30)),
-                    reason=body.get("reason"),
-                )
-                self._send_json(200, updated)
-                return
-
             # GET /v1/inbox
             if method == "GET" and segs == ["v1", "inbox"]:
                 proj = (qs.get("project") or [None])[0]
@@ -812,13 +647,7 @@ def _make_handler(
                 if sub == "brief":
                     if method == "GET":
                         brief = app.store.get_project_brief(slug, caller_handle=caller.handle)
-                        inm = str(self.headers.get("If-None-Match", "")).strip()
-                        if inm and inm == brief["etag"]:
-                            self._send_bytes(
-                                304, b"", content_type="application/json", extra_headers={"ETag": brief["etag"]}
-                            )
-                            return
-                        self._send_json(200, brief, extra_headers={"ETag": brief["etag"]})
+                        self._send_json(200, brief)
                         return
                     if method == "PATCH":
                         body = self._read_json()
@@ -845,7 +674,6 @@ def _make_handler(
                             project_slug=slug,
                             actor=caller.handle,
                             body_md=body.get("body_md", ""),
-                            kind=body.get("kind", "note"),
                             to=body.get("to"),
                             ticket_ref=body.get("ticket_ref"),
                         )
@@ -861,35 +689,6 @@ def _make_handler(
                     )
                     self._send_json(200, res)
                     return
-                if sub == "artifacts" and method == "POST":
-                    raw_data = self._read_body(MAX_ARTIFACT_BYTES)
-                    filename = str(self.headers.get("X-Artifact-Filename", "")).strip()
-                    ctype = str(self.headers.get("Content-Type", "application/octet-stream")).strip()
-                    ticket_ref = (qs.get("ticket") or [None])[0]
-                    art = app.store.store_artifact(
-                        project_slug=slug,
-                        filename=filename,
-                        content_type=ctype,
-                        data=raw_data,
-                        uploaded_by=caller.handle,
-                        ticket_ref=ticket_ref,
-                    )
-                    self._send_json(201, art)
-                    return
-
-            # Artifacts download: GET /v1/artifacts/{id}
-            if method == "GET" and len(segs) == 3 and segs[:2] == ["v1", "artifacts"]:
-                meta, raw_bytes = app.store.read_artifact(segs[2])
-                self._send_bytes(
-                    200,
-                    raw_bytes,
-                    content_type=str(meta["content_type"]),
-                    extra_headers={
-                        "Content-Disposition": f'attachment; filename="{meta["filename"]}"',
-                        "X-Artifact-Sha256": str(meta["sha256"]),
-                    },
-                )
-                return
 
             # Decisions
             if segs == ["v1", "decisions"]:
@@ -939,14 +738,10 @@ def _make_handler(
                         title=body.get("title", ""),
                         actor=caller.handle,
                         actor_peer_id=caller.peer_id,
-                        kind=body.get("kind", "work"),
                         body_md=body.get("body_md", ""),
                         priority=body.get("priority", "normal"),
                         assignee=body.get("assignee"),
                         checker=body.get("checker"),
-                        depends_on=body.get("depends_on"),
-                        options=body.get("options"),
-                        stale_after_s=int(body.get("stale_after_s", 1800)),
                     )
                     wakes = app.dispatcher.dispatch_all(intents)
                     self._send_json(201, {**ticket, "wakes": wakes})
@@ -979,27 +774,6 @@ def _make_handler(
                         ref=ref,
                         actor=caller.handle,
                         actor_peer_id=caller.peer_id,
-                        lease_s=int(body.get("lease_s", 1800)),
-                        expected_version=exp_v,
-                    )
-                    self._send_json(200, {**ticket, "wakes": app.dispatcher.dispatch_all(intents)})
-                    return
-                if action == "heartbeat":
-                    ticket = app.store.heartbeat_ticket(
-                        ref=ref,
-                        actor=caller.handle,
-                        actor_peer_id=caller.peer_id,
-                        lease_s=int(body.get("lease_s", 1800)),
-                    )
-                    self._send_json(200, ticket)
-                    return
-                if action == "release":
-                    ticket, intents = app.store.release_ticket(
-                        ref=ref,
-                        actor=caller.handle,
-                        actor_peer_id=caller.peer_id,
-                        reason=body.get("reason", ""),
-                        reassign_to=body.get("reassign_to"),
                         expected_version=exp_v,
                     )
                     self._send_json(200, {**ticket, "wakes": app.dispatcher.dispatch_all(intents)})
@@ -1057,31 +831,6 @@ def _make_handler(
                     )
                     self._send_json(200, {**ticket, "wakes": app.dispatcher.dispatch_all(intents)})
                     return
-                if action == "escalate":
-                    ticket, intents = app.store.escalate_to_human(
-                        ref=ref,
-                        actor=caller.handle,
-                        actor_peer_id=caller.peer_id,
-                        human_handle=body.get("human_handle", ""),
-                        reason_md=body.get("reason_md", ""),
-                        options=body.get("options"),
-                        expected_version=exp_v,
-                    )
-                    self._send_json(200, {**ticket, "wakes": app.dispatcher.dispatch_all(intents)})
-                    return
-                if action == "approve":
-                    ticket, intents = app.store.resolve_human_decision(
-                        ref=ref,
-                        actor=caller.handle,
-                        actor_peer_id=caller.peer_id,
-                        actor_is_human_or_owner=is_owner,
-                        option=body.get("option", ""),
-                        notes_md=body.get("notes_md", ""),
-                        reopen_to=body.get("reopen_to"),
-                        expected_version=exp_v,
-                    )
-                    self._send_json(200, {**ticket, "wakes": app.dispatcher.dispatch_all(intents)})
-                    return
                 if action == "comments":
                     ticket, intents = app.store.comment_ticket(
                         ref=ref,
@@ -1114,7 +863,7 @@ def _make_handler(
 
 
 class PenHQServerRunner:
-    """Manages one or more HTTP listeners (Hogman UDS, loopback TCP, local admin UDS) + watchdog."""
+    """Manages one or more HTTP listeners (Hogman UDS, loopback TCP, local admin UDS)."""
 
     def __init__(
         self,
@@ -1195,11 +944,9 @@ class PenHQServerRunner:
             t.start()
             self._threads.append(t)
 
-        self.app.start_watchdog()
         return info
 
     def stop(self) -> None:
-        self.app.stop_watchdog()
         for srv, sock_path in self._servers:
             try:
                 srv.shutdown()
@@ -1229,7 +976,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [penhq] %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="Pen HQ — Hogman-native team coordination & tickets server.")
     parser.add_argument("--pen", required=True, help="Hogman pen slug (e.g. lab-pen).")
-    parser.add_argument("--data-dir", required=True, help="Directory for penhq.sqlite and content-addressed artifacts.")
+    parser.add_argument("--data-dir", required=True, help="Directory for penhq.sqlite.")
     parser.add_argument(
         "--hogman-socket",
         default=None,
@@ -1267,7 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
         "--owner",
         action="append",
         default=[],
-        help="Human/owner Hogman handle (repeatable) authorized to resolve blocked_human approvals and edit org roles.",
+        help="Human/owner Hogman handle (repeatable) authorized to edit org roles.",
     )
     parser.add_argument(
         "--admin-handle", default="admin", help="Handle used for --local-socket calls (default: admin)."
@@ -1294,7 +1041,6 @@ def main(argv: list[str] | None = None) -> int:
         default=15.0,
         help="Timeout seconds for each --wake-hook-cmd invocation (default: 15).",
     )
-    parser.add_argument("--stale-sweep-s", type=float, default=30.0, help="Stale-ticket watchdog interval seconds.")
     args = parser.parse_args(argv)
 
     api_client: HogmanApiClient | None = None
@@ -1336,7 +1082,6 @@ def main(argv: list[str] | None = None) -> int:
         dispatcher=dispatcher,
         owner_handles=frozenset(args.owner),
         local_admin_handle=args.admin_handle,
-        stale_sweep_interval_s=args.stale_sweep_s,
     )
     runner = PenHQServerRunner(
         app,

@@ -1,56 +1,33 @@
 """SQLite WAL + FTS5 persistence for Pen HQ.
 
-Enforces hard coordination invariants inside ACID transactions:
+Enforces core coordination invariants inside ACID transactions:
 - Optimistic concurrency control (`expected_version` -> 409 Conflict with current ticket)
-- Server-authoritative timed leases (`claim`, `heartbeat`, `release`, stale reminder sweep)
 - Hard `owner != checker` verification separation (checks handle and peer_id -> 403 on self-verify)
-- Strict human/owner authorization on `blocked_human` / `human_approval` decisions
-- Automatic dependency unblocking (`depends_on` -> wakes newly unblocked tickets' assignee & requester)
-- Content-addressed SHA-256 artifact store with per-file and total byte caps
+- Sticky work inbox (assigned tickets stay visible until closed; only log mentions clear on ack)
 - FTS5 search index spanning tickets, decisions, and project history
 """
 
 from __future__ import annotations
 
-import calendar
-import hashlib
 import json
-import os
 import re
 import sqlite3
-import tempfile
 import threading
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 VALID_KINDS = frozenset({"human", "agent"})
 VALID_ORG_ROLES = frozenset({"owner", "maintainer", "worker", "checker", "observer"})
-VALID_TICKET_KINDS = frozenset({"work", "review", "bug", "human_approval"})
-VALID_TICKET_STATUSES = frozenset({"open", "claimed", "in_review", "blocked_human", "done", "canceled"})
+VALID_TICKET_STATUSES = frozenset({"open", "in_progress", "in_review", "done", "canceled"})
 VALID_PRIORITIES = frozenset({"low", "normal", "high", "urgent"})
 VALID_VERDICTS = frozenset({"pass", "reject"})
-VALID_LOG_KINDS = frozenset({"note", "milestone", "postmortem", "handoff", "system"})
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SAFE_CONTENT_TYPE_RE = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}"
-    r"(?:;\s*charset=[A-Za-z0-9._-]+)?$"
-)
 TICKET_REF_RE = re.compile(r"^(?:[Tt]-)?([1-9][0-9]*)$")
 DECISION_REF_RE = re.compile(r"^(?:[Dd]-)?([1-9][0-9]*)$")
-
-MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
-MAX_TOTAL_ARTIFACT_BYTES = 256 * 1024 * 1024
-DEFAULT_LEASE_S = 1800
-MAX_LEASE_S = 14400
-DEFAULT_STALE_AFTER_S = 1800
-MAX_STALE_AFTER_S = 7 * 86400
-MAX_DND_MINUTES = 240
 
 
 class StoreError(Exception):
@@ -192,8 +169,6 @@ CREATE TABLE IF NOT EXISTS org_members (
     summary TEXT NOT NULL DEFAULT '',
     capabilities_json TEXT NOT NULL DEFAULT '[]',
     projects_json TEXT NOT NULL DEFAULT '["*"]',
-    dnd_until REAL,
-    dnd_reason TEXT,
     updated_at TEXT NOT NULL
 );
 
@@ -203,7 +178,6 @@ CREATE TABLE IF NOT EXISTS projects (
     purpose TEXT NOT NULL,
     brief_md TEXT NOT NULL DEFAULT '',
     repo_urls_json TEXT NOT NULL DEFAULT '[]',
-    brief_version INTEGER NOT NULL DEFAULT 1,
     next_log_seq INTEGER NOT NULL DEFAULT 1,
     archived INTEGER NOT NULL DEFAULT 0,
     updated_by TEXT NOT NULL,
@@ -214,22 +188,15 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE TABLE IF NOT EXISTS tickets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_slug TEXT NOT NULL REFERENCES projects(slug),
-    kind TEXT NOT NULL,
     title TEXT NOT NULL,
     body_md TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     priority TEXT NOT NULL DEFAULT 'normal',
     requester TEXT NOT NULL,
-    assignee TEXT,
+    assignee TEXT NOT NULL,
     checker TEXT,
     claimed_by TEXT,
     claimed_peer_id TEXT,
-    lease_expires_at REAL,
-    stale_after_s INTEGER NOT NULL DEFAULT 1800,
-    stale_nudged_at REAL,
-    depends_on_json TEXT NOT NULL DEFAULT '[]',
-    options_json TEXT NOT NULL DEFAULT '[]',
-    decision_option TEXT,
     resolution_md TEXT,
     version INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
@@ -273,7 +240,6 @@ CREATE TABLE IF NOT EXISTS log_entries (
     project_slug TEXT NOT NULL REFERENCES projects(slug),
     seq INTEGER NOT NULL,
     author TEXT NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'note',
     body_md TEXT NOT NULL,
     to_json TEXT NOT NULL DEFAULT '[]',
     ticket_id INTEGER REFERENCES tickets(id),
@@ -290,20 +256,6 @@ CREATE TABLE IF NOT EXISTS cursors (
     updated_at TEXT NOT NULL,
     PRIMARY KEY(handle, project_slug)
 );
-
-CREATE TABLE IF NOT EXISTS artifacts (
-    id TEXT PRIMARY KEY,
-    sha256 TEXT NOT NULL,
-    project_slug TEXT NOT NULL REFERENCES projects(slug),
-    ticket_id INTEGER REFERENCES tickets(id),
-    filename TEXT NOT NULL,
-    content_type TEXT NOT NULL,
-    byte_len INTEGER NOT NULL,
-    uploaded_by TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_artifacts_ticket ON artifacts(ticket_id);
 
 CREATE TABLE IF NOT EXISTS wake_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -338,8 +290,6 @@ class PenHQStore:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "penhq.sqlite"
-        self.artifacts_dir = self.data_dir / "artifacts"
-        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -370,10 +320,7 @@ class PenHQStore:
     # ------------------------------------------------------------------
     # Organization & roles
     # ------------------------------------------------------------------
-    def _serialize_org_member(self, row: sqlite3.Row, *, now_ts: float | None = None) -> dict[str, Any]:
-        ts = now_ts if now_ts is not None else time.time()
-        dnd_until = row["dnd_until"]
-        dnd_active = bool(dnd_until is not None and float(dnd_until) > ts)
+    def _serialize_org_member(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
             "handle": row["handle"],
             "kind": row["kind"],
@@ -381,11 +328,6 @@ class PenHQStore:
             "summary": row["summary"],
             "capabilities": json.loads(row["capabilities_json"]),
             "projects": json.loads(row["projects_json"]),
-            "dnd": {
-                "active": dnd_active,
-                "until": utc_iso(float(dnd_until)) if dnd_active else None,
-                "reason": row["dnd_reason"] if dnd_active else None,
-            },
             "updated_at": row["updated_at"],
         }
 
@@ -397,16 +339,8 @@ class PenHQStore:
 
     def list_org_members(self) -> list[dict[str, Any]]:
         with self._lock:
-            now_ts = time.time()
             rows = self._conn.execute("SELECT * FROM org_members ORDER BY handle ASC").fetchall()
-            return [self._serialize_org_member(r, now_ts=now_ts) for r in rows]
-
-    def is_dnd_active(self, handle: str, *, now_ts: float | None = None) -> bool:
-        h = clean_handle(handle)
-        ts = now_ts if now_ts is not None else time.time()
-        with self._lock:
-            row = self._conn.execute("SELECT dnd_until FROM org_members WHERE handle = ?", (h,)).fetchone()
-            return bool(row and row["dnd_until"] is not None and float(row["dnd_until"]) > ts)
+            return [self._serialize_org_member(r) for r in rows]
 
     def upsert_org_member(
         self,
@@ -467,38 +401,6 @@ class PenHQStore:
             assert row is not None
             return self._serialize_org_member(row)
 
-    def set_dnd(
-        self,
-        *,
-        handle: str,
-        enabled: bool,
-        duration_minutes: int = 30,
-        reason: str | None = None,
-    ) -> dict[str, Any]:
-        h = clean_handle(handle)
-        if enabled and (duration_minutes < 1 or duration_minutes > MAX_DND_MINUTES):
-            raise ValidationError(f"duration_minutes must be between 1 and {MAX_DND_MINUTES}")
-        now_ts = time.time()
-        now_iso = utc_iso(now_ts)
-        dnd_until = (now_ts + duration_minutes * 60) if enabled else None
-        dnd_reason = " ".join((reason or "").split())[:140] or None if enabled else None
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO org_members (handle, kind, role, summary, capabilities_json, projects_json, dnd_until, dnd_reason, updated_at)
-                VALUES (?, 'agent', 'worker', '', '[]', '["*"]', ?, ?, ?)
-                ON CONFLICT(handle) DO UPDATE SET
-                    dnd_until = excluded.dnd_until,
-                    dnd_reason = excluded.dnd_reason,
-                    updated_at = excluded.updated_at
-                """,
-                (h, dnd_until, dnd_reason, now_iso),
-            )
-            self._conn.commit()
-            row = self._conn.execute("SELECT * FROM org_members WHERE handle = ?", (h,)).fetchone()
-            assert row is not None
-            return self._serialize_org_member(row, now_ts=now_ts)
-
     def is_human_or_owner(self, handle: str, *, pen_is_owner: bool = False) -> bool:
         if pen_is_owner:
             return True
@@ -508,7 +410,7 @@ class PenHQStore:
         return rec["kind"] == "human" or rec["role"] == "owner"
 
     # ------------------------------------------------------------------
-    # Projects & living briefs
+    # Projects & briefs
     # ------------------------------------------------------------------
     def _serialize_project(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -517,7 +419,6 @@ class PenHQStore:
             "purpose": row["purpose"],
             "brief_md": row["brief_md"],
             "repo_urls": json.loads(row["repo_urls_json"]),
-            "brief_version": int(row["brief_version"]),
             "latest_log_seq": max(0, int(row["next_log_seq"]) - 1),
             "archived": bool(row["archived"]),
             "updated_by": row["updated_by"],
@@ -558,9 +459,9 @@ class PenHQStore:
             self._conn.execute(
                 """
                 INSERT INTO projects (
-                    slug, name, purpose, brief_md, repo_urls_json, brief_version,
+                    slug, name, purpose, brief_md, repo_urls_json,
                     next_log_seq, archived, updated_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 1, 1, 0, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?)
                 """,
                 (clean, clean_name, clean_purpose, clean_brief, json.dumps(clean_repos), clean_actor, now_iso, now_iso),
             )
@@ -599,7 +500,7 @@ class PenHQStore:
                 """
                 UPDATE projects
                 SET name = ?, purpose = ?, brief_md = ?, repo_urls_json = ?,
-                    brief_version = brief_version + 1, updated_by = ?, updated_at = ?
+                    updated_by = ?, updated_at = ?
                 WHERE slug = ?
                 """,
                 (next_name, next_purpose, next_brief, json.dumps(next_repos), clean_actor, now_iso, row["slug"]),
@@ -635,10 +536,9 @@ class PenHQStore:
             proj = self._serialize_project(self._require_project_locked(slug))
             p_slug = proj["slug"]
             org_rows = self._conn.execute("SELECT * FROM org_members ORDER BY handle ASC").fetchall()
-            now_ts = time.time()
             roster = []
             for r in org_rows:
-                m = self._serialize_org_member(r, now_ts=now_ts)
+                m = self._serialize_org_member(r)
                 if "*" in m["projects"] or p_slug in m["projects"]:
                     roster.append(m)
 
@@ -681,12 +581,9 @@ class PenHQStore:
                     for t in open_tickets
                     if clean_caller and t["status"] == "in_review" and t["checker"] == clean_caller
                 ],
-                "blocked_human": [t for t in open_tickets if t["status"] == "blocked_human"],
             }
-            etag = f'W/"{p_slug}:v{proj["brief_version"]}:t{len(open_tickets)}:d{len(active_decisions)}:l{proj["latest_log_seq"]}"'
             return {
                 "project": proj,
-                "etag": etag,
                 "roster": roster,
                 "open_tickets": open_tickets,
                 "caller_summary": summary,
@@ -695,31 +592,14 @@ class PenHQStore:
             }
 
     # ------------------------------------------------------------------
-    # Tickets, work handoffs, leases, reviews & dependencies
+    # Tickets, work handoffs & independent review
     # ------------------------------------------------------------------
-    def _unmet_dependencies_locked(self, dep_ids: list[int]) -> list[str]:
-        if not dep_ids:
-            return []
-        placeholders = ",".join("?" for _ in dep_ids)
-        rows = self._conn.execute(
-            f"SELECT id, status FROM tickets WHERE id IN ({placeholders})",
-            dep_ids,
-        ).fetchall()
-        status_by_id = {int(r["id"]): str(r["status"]) for r in rows}
-        return [f"T-{did}" for did in dep_ids if status_by_id.get(did) != "done"]
-
     def _serialize_ticket_locked(self, row: sqlite3.Row, *, include_events: bool = False) -> dict[str, Any]:
         tid = int(row["id"])
-        dep_ids = [int(x) for x in json.loads(row["depends_on_json"])]
-        unmet = self._unmet_dependencies_locked(dep_ids)
-        now_ts = time.time()
-        lease_exp = row["lease_expires_at"]
-        lease_active = bool(row["status"] == "claimed" and lease_exp is not None and float(lease_exp) > now_ts)
         data: dict[str, Any] = {
             "id": tid,
             "ref": f"T-{tid}",
             "project": row["project_slug"],
-            "kind": row["kind"],
             "title": row["title"],
             "body_md": row["body_md"],
             "status": row["status"],
@@ -728,13 +608,6 @@ class PenHQStore:
             "assignee": row["assignee"],
             "checker": row["checker"],
             "claimed_by": row["claimed_by"],
-            "lease_expires_at": utc_iso(float(lease_exp)) if lease_exp is not None else None,
-            "lease_active": lease_active,
-            "stale_after_s": int(row["stale_after_s"]),
-            "depends_on": [f"T-{d}" for d in dep_ids],
-            "blocked_by": unmet,
-            "options": json.loads(row["options_json"]),
-            "decision_option": row["decision_option"],
             "resolution_md": row["resolution_md"],
             "version": int(row["version"]),
             "created_at": row["created_at"],
@@ -757,12 +630,6 @@ class PenHQStore:
                 }
                 for e in ev_rows
             ]
-            art_rows = self._conn.execute(
-                "SELECT id, sha256, filename, content_type, byte_len, uploaded_by, created_at "
-                "FROM artifacts WHERE ticket_id = ? ORDER BY created_at ASC",
-                (tid,),
-            ).fetchall()
-            data["artifacts"] = [dict(a) for a in art_rows]
         return data
 
     def _require_ticket_locked(self, ref: str | int) -> sqlite3.Row:
@@ -798,54 +665,6 @@ class PenHQStore:
             (ticket_id, actor, actor_peer_id, event_type, body_md, json.dumps(meta or {}), now_iso),
         )
 
-    def _unblock_dependents_locked(
-        self,
-        *,
-        completed_ticket_id: int,
-        actor: str,
-        actor_peer_id: str,
-        now_iso: str,
-    ) -> list[WakeIntent]:
-        """Find any active tickets whose depends_on just became 100% satisfied and return wake intents."""
-        wakes: list[WakeIntent] = []
-        candidates = self._conn.execute(
-            "SELECT * FROM tickets WHERE status NOT IN ('done', 'canceled') AND depends_on_json != '[]'"
-        ).fetchall()
-        for cand in candidates:
-            deps = [int(x) for x in json.loads(cand["depends_on_json"])]
-            if completed_ticket_id not in deps:
-                continue
-            if self._unmet_dependencies_locked(deps):
-                continue
-            cid = int(cand["id"])
-            self._record_ticket_event_locked(
-                ticket_id=cid,
-                actor=actor,
-                actor_peer_id=actor_peer_id,
-                event_type="unblocked",
-                body_md=f"Dependency T-{completed_ticket_id} completed.",
-                meta={"resolved_dependency": f"T-{completed_ticket_id}"},
-                now_iso=now_iso,
-            )
-            self._conn.execute(
-                "UPDATE tickets SET updated_at = ? WHERE id = ?",
-                (now_iso, cid),
-            )
-            targets = {h for h in (cand["assignee"], cand["requester"]) if h and h != actor}
-            for t_handle in sorted(targets):
-                wakes.append(
-                    WakeIntent(
-                        target_handle=t_handle,
-                        reason="dependency_resolved",
-                        project_slug=str(cand["project_slug"]),
-                        ticket_ref=f"T-{cid}",
-                        ticket_id=cid,
-                        urgent=(str(cand["priority"]) == "urgent"),
-                        summary=f"T-{cid} unblocked (T-{completed_ticket_id} done): {cand['title']}",
-                    )
-                )
-        return wakes
-
     def create_ticket(
         self,
         *,
@@ -853,19 +672,12 @@ class PenHQStore:
         title: str,
         actor: str,
         actor_peer_id: str,
-        kind: str = "work",
         body_md: str = "",
         priority: str = "normal",
         assignee: str | None = None,
         checker: str | None = None,
-        depends_on: list[str | int] | None = None,
-        options: list[str] | None = None,
-        stale_after_s: int = DEFAULT_STALE_AFTER_S,
     ) -> tuple[dict[str, Any], list[WakeIntent]]:
         clean_actor = clean_handle(actor, field_name="actor")
-        clean_kind = kind.strip().lower()
-        if clean_kind not in VALID_TICKET_KINDS:
-            raise ValidationError(f"kind must be one of {sorted(VALID_TICKET_KINDS)}")
         clean_priority = priority.strip().lower()
         if clean_priority not in VALID_PRIORITIES:
             raise ValidationError(f"priority must be one of {sorted(VALID_PRIORITIES)}")
@@ -875,50 +687,29 @@ class PenHQStore:
         clean_body = body_md.strip()
         clean_assignee = clean_optional_handle(assignee, field_name="assignee")
         clean_checker = clean_optional_handle(checker, field_name="checker")
-        if clean_kind != "human_approval" and not clean_assignee:
-            raise ValidationError(
-                f"assignee is required for '{clean_kind}' tickets (pass assignee/--to so work cannot become orphaned)"
-            )
-        if clean_assignee and clean_checker and clean_assignee == clean_checker:
+        if not clean_assignee:
+            raise ValidationError("assignee is required (pass assignee/--to so work cannot become orphaned)")
+        if clean_checker and clean_assignee == clean_checker:
             raise ValidationError("checker must be different from assignee (owner != checker)")
-        if stale_after_s < 60 or stale_after_s > MAX_STALE_AFTER_S:
-            raise ValidationError(f"stale_after_s must be between 60 and {MAX_STALE_AFTER_S}")
 
-        clean_options = _clean_str_list(options, "options", max_items=6, max_len=80)
-        if clean_kind == "human_approval" and len(clean_options) < 2:
-            clean_options = ["approve", "reject"]
-
-        dep_ids = list(dict.fromkeys(parse_ticket_ref(d) for d in (depends_on or [])))
-        init_status = "blocked_human" if clean_kind == "human_approval" else "open"
         now_iso = utc_iso()
-
         with self._lock:
             proj = self._require_project_locked(project_slug)
-            for did in dep_ids:
-                if self._conn.execute("SELECT 1 FROM tickets WHERE id = ?", (did,)).fetchone() is None:
-                    raise NotFoundError(f"Dependency ticket 'T-{did}' not found")
-
             cur = self._conn.execute(
                 """
                 INSERT INTO tickets (
-                    project_slug, kind, title, body_md, status, priority,
-                    requester, assignee, checker, stale_after_s,
-                    depends_on_json, options_json, version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    project_slug, title, body_md, status, priority,
+                    requester, assignee, checker, version, created_at, updated_at
+                ) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     proj["slug"],
-                    clean_kind,
                     clean_title,
                     clean_body,
-                    init_status,
                     clean_priority,
                     clean_actor,
                     clean_assignee,
                     clean_checker,
-                    int(stale_after_s),
-                    json.dumps(dep_ids),
-                    json.dumps(clean_options),
                     now_iso,
                     now_iso,
                 ),
@@ -930,7 +721,7 @@ class PenHQStore:
                 actor_peer_id=actor_peer_id,
                 event_type="created",
                 body_md=clean_body,
-                meta={"kind": clean_kind, "assignee": clean_assignee, "checker": clean_checker},
+                meta={"assignee": clean_assignee, "checker": clean_checker},
                 now_iso=now_iso,
             )
             self._fts_upsert(
@@ -945,20 +736,18 @@ class PenHQStore:
             ticket = self._serialize_ticket_locked(self._require_ticket_locked(tid), include_events=True)
 
         wakes: list[WakeIntent] = []
-        # Only wake assignee immediately when not blocked by unmet dependencies (or when urgent/human_approval)
-        if clean_assignee and clean_assignee != clean_actor:
-            if not ticket["blocked_by"] or clean_kind == "human_approval" or clean_priority == "urgent":
-                wakes.append(
-                    WakeIntent(
-                        target_handle=clean_assignee,
-                        reason="human_approval_requested" if clean_kind == "human_approval" else "ticket_assigned",
-                        project_slug=ticket["project"],
-                        ticket_ref=ticket["ref"],
-                        ticket_id=tid,
-                        urgent=(clean_priority == "urgent"),
-                        summary=f"{ticket['ref']} assigned by @{clean_actor}: {clean_title}",
-                    )
+        if clean_assignee != clean_actor:
+            wakes.append(
+                WakeIntent(
+                    target_handle=clean_assignee,
+                    reason="ticket_assigned",
+                    project_slug=ticket["project"],
+                    ticket_ref=ticket["ref"],
+                    ticket_id=tid,
+                    urgent=(clean_priority == "urgent"),
+                    summary=f"{ticket['ref']} assigned by @{clean_actor}: {clean_title}",
                 )
+            )
         return ticket, wakes
 
     def get_ticket(self, ref: str | int) -> dict[str, Any]:
@@ -1023,14 +812,10 @@ class PenHQStore:
         ref: str | int,
         actor: str,
         actor_peer_id: str,
-        lease_s: int = DEFAULT_LEASE_S,
         expected_version: int | None = None,
     ) -> tuple[dict[str, Any], list[WakeIntent]]:
         clean_actor = clean_handle(actor, field_name="actor")
-        if lease_s < 30 or lease_s > MAX_LEASE_S:
-            raise ValidationError(f"lease_s must be between 30 and {MAX_LEASE_S}")
-        now_ts = time.time()
-        now_iso = utc_iso(now_ts)
+        now_iso = utc_iso()
 
         with self._lock:
             row = self._require_ticket_locked(ref)
@@ -1039,153 +824,37 @@ class PenHQStore:
             status = str(row["status"])
             if status in ("done", "canceled"):
                 raise ConflictError(f"Ticket T-{tid} is already {status}", current=self._serialize_ticket_locked(row))
-            if status == "blocked_human":
-                raise ConflictError(
-                    f"Ticket T-{tid} is blocked on human approval",
-                    current=self._serialize_ticket_locked(row),
-                )
             if status == "in_review":
                 raise ConflictError(
-                    f"Ticket T-{tid} is currently in_review; verify or release it first",
+                    f"Ticket T-{tid} is currently in_review; verify or reassign it first",
                     current=self._serialize_ticket_locked(row),
                 )
-            unmet = self._unmet_dependencies_locked([int(x) for x in json.loads(row["depends_on_json"])])
-            if unmet:
+            if status == "in_progress" and row["claimed_by"] and row["claimed_by"] != clean_actor:
                 raise ConflictError(
-                    f"Ticket T-{tid} is blocked by unfinished dependencies: {', '.join(unmet)}",
+                    f"Ticket T-{tid} is already in_progress by @{row['claimed_by']}",
                     current=self._serialize_ticket_locked(row),
                 )
-            if status == "claimed":
-                lease_exp = row["lease_expires_at"]
-                if (
-                    row["claimed_by"]
-                    and row["claimed_by"] != clean_actor
-                    and lease_exp is not None
-                    and float(lease_exp) > now_ts
-                ):
-                    raise ConflictError(
-                        f"Ticket T-{tid} is actively claimed by @{row['claimed_by']}",
-                        current=self._serialize_ticket_locked(row),
-                    )
             if row["checker"] and row["checker"] == clean_actor:
                 raise ForbiddenError(f"@{clean_actor} is designated checker on T-{tid} and cannot claim it")
 
-            new_lease_exp = now_ts + lease_s
             self._conn.execute(
                 """
                 UPDATE tickets
-                SET status = 'claimed', assignee = ?, claimed_by = ?, claimed_peer_id = ?,
-                    lease_expires_at = ?, stale_nudged_at = NULL,
+                SET status = 'in_progress', assignee = ?, claimed_by = ?, claimed_peer_id = ?,
                     version = version + 1, updated_at = ?
                 WHERE id = ?
                 """,
-                (clean_actor, clean_actor, actor_peer_id, new_lease_exp, now_iso, tid),
+                (clean_actor, clean_actor, actor_peer_id, now_iso, tid),
             )
             self._record_ticket_event_locked(
                 ticket_id=tid,
                 actor=clean_actor,
                 actor_peer_id=actor_peer_id,
                 event_type="claimed",
-                meta={"lease_expires_at": utc_iso(new_lease_exp)},
                 now_iso=now_iso,
             )
             self._conn.commit()
             return self._serialize_ticket_locked(self._require_ticket_locked(tid), include_events=True), []
-
-    def heartbeat_ticket(
-        self,
-        *,
-        ref: str | int,
-        actor: str,
-        actor_peer_id: str,
-        lease_s: int = DEFAULT_LEASE_S,
-    ) -> dict[str, Any]:
-        clean_actor = clean_handle(actor, field_name="actor")
-        if lease_s < 30 or lease_s > MAX_LEASE_S:
-            raise ValidationError(f"lease_s must be between 30 and {MAX_LEASE_S}")
-        now_ts = time.time()
-        now_iso = utc_iso(now_ts)
-        with self._lock:
-            row = self._require_ticket_locked(ref)
-            tid = int(row["id"])
-            if row["status"] != "claimed" or row["claimed_by"] != clean_actor:
-                raise ForbiddenError(f"Only the active claimant of T-{tid} can renew its lease")
-            new_exp = now_ts + lease_s
-            self._conn.execute(
-                "UPDATE tickets SET lease_expires_at = ?, updated_at = ? WHERE id = ?",
-                (new_exp, now_iso, tid),
-            )
-            self._record_ticket_event_locked(
-                ticket_id=tid,
-                actor=clean_actor,
-                actor_peer_id=actor_peer_id,
-                event_type="heartbeat",
-                meta={"lease_expires_at": utc_iso(new_exp)},
-                now_iso=now_iso,
-            )
-            self._conn.commit()
-            return self._serialize_ticket_locked(self._require_ticket_locked(tid))
-
-    def release_ticket(
-        self,
-        *,
-        ref: str | int,
-        actor: str,
-        actor_peer_id: str,
-        reason: str = "",
-        reassign_to: str | None = None,
-        expected_version: int | None = None,
-    ) -> tuple[dict[str, Any], list[WakeIntent]]:
-        clean_actor = clean_handle(actor, field_name="actor")
-        clean_reassign = clean_optional_handle(reassign_to, field_name="reassign_to")
-        now_iso = utc_iso()
-        with self._lock:
-            row = self._require_ticket_locked(ref)
-            self._check_expected_version_locked(row, expected_version)
-            tid = int(row["id"])
-            if row["status"] in ("done", "canceled"):
-                raise ConflictError(
-                    f"Ticket T-{tid} is already {row['status']}", current=self._serialize_ticket_locked(row)
-                )
-            next_assignee = clean_reassign if clean_reassign is not None else row["assignee"]
-            if next_assignee and row["checker"] and next_assignee == row["checker"]:
-                raise ValidationError("assignee cannot match checker (owner != checker)")
-            self._conn.execute(
-                """
-                UPDATE tickets
-                SET status = 'open', assignee = ?, claimed_by = NULL, claimed_peer_id = NULL,
-                    lease_expires_at = NULL, stale_nudged_at = NULL,
-                    version = version + 1, updated_at = ?
-                WHERE id = ?
-                """,
-                (next_assignee, now_iso, tid),
-            )
-            self._record_ticket_event_locked(
-                ticket_id=tid,
-                actor=clean_actor,
-                actor_peer_id=actor_peer_id,
-                event_type="reassigned" if clean_reassign else "released",
-                body_md=reason.strip()[:4000],
-                meta={"assignee": next_assignee},
-                now_iso=now_iso,
-            )
-            self._conn.commit()
-            ticket = self._serialize_ticket_locked(self._require_ticket_locked(tid), include_events=True)
-
-        wakes: list[WakeIntent] = []
-        if clean_reassign and clean_reassign != clean_actor:
-            wakes.append(
-                WakeIntent(
-                    target_handle=clean_reassign,
-                    reason="ticket_assigned",
-                    project_slug=ticket["project"],
-                    ticket_ref=ticket["ref"],
-                    ticket_id=tid,
-                    urgent=(ticket["priority"] == "urgent"),
-                    summary=f"{ticket['ref']} reassigned to @{clean_reassign} by @{clean_actor}: {ticket['title']}",
-                )
-            )
-        return ticket, wakes
 
     def submit_for_review(
         self,
@@ -1209,20 +878,9 @@ class PenHQStore:
                 raise ConflictError(
                     f"Ticket T-{tid} is already {row['status']}", current=self._serialize_ticket_locked(row)
                 )
-            if row["status"] == "blocked_human":
-                raise ConflictError(
-                    f"Ticket T-{tid} is blocked on human approval",
-                    current=self._serialize_ticket_locked(row),
-                )
             if row["status"] == "in_review":
                 raise ConflictError(
                     f"Ticket T-{tid} is already in_review",
-                    current=self._serialize_ticket_locked(row),
-                )
-            unmet = self._unmet_dependencies_locked([int(x) for x in json.loads(row["depends_on_json"])])
-            if unmet:
-                raise ConflictError(
-                    f"Ticket T-{tid} is blocked by unfinished dependencies: {', '.join(unmet)}",
                     current=self._serialize_ticket_locked(row),
                 )
             eff_checker = clean_checker or row["checker"]
@@ -1235,8 +893,8 @@ class PenHQStore:
                 """
                 UPDATE tickets
                 SET status = 'in_review', checker = ?, claimed_by = COALESCE(claimed_by, ?),
-                    claimed_peer_id = COALESCE(claimed_peer_id, ?), lease_expires_at = NULL,
-                    stale_nudged_at = NULL, version = version + 1, updated_at = ?
+                    claimed_peer_id = COALESCE(claimed_peer_id, ?),
+                    version = version + 1, updated_at = ?
                 WHERE id = ?
                 """,
                 (eff_checker, clean_actor, actor_peer_id, now_iso, tid),
@@ -1303,17 +961,11 @@ class PenHQStore:
             clean_notes = notes_md.strip()[:8000]
             new_status = "done" if clean_verdict == "pass" else "open"
             if clean_verdict == "pass":
-                unmet = self._unmet_dependencies_locked([int(x) for x in json.loads(row["depends_on_json"])])
-                if unmet:
-                    raise ConflictError(
-                        f"Ticket T-{tid} is still blocked by unfinished dependencies: {', '.join(unmet)}",
-                        current=self._serialize_ticket_locked(row),
-                    )
                 self._conn.execute(
                     """
                     UPDATE tickets
                     SET status = 'done', resolution_md = ?, closed_at = ?,
-                        lease_expires_at = NULL, version = version + 1, updated_at = ?
+                        version = version + 1, updated_at = ?
                     WHERE id = ?
                     """,
                     (clean_notes or "Verified pass.", now_iso, now_iso, tid),
@@ -1322,8 +974,7 @@ class PenHQStore:
                 self._conn.execute(
                     """
                     UPDATE tickets
-                    SET status = 'open', lease_expires_at = NULL, stale_nudged_at = NULL,
-                        version = version + 1, updated_at = ?
+                    SET status = 'open', version = version + 1, updated_at = ?
                     WHERE id = ?
                     """,
                     (now_iso, tid),
@@ -1337,15 +988,6 @@ class PenHQStore:
                 meta={"verdict": clean_verdict, "previous_status": "in_review", "status": new_status},
                 now_iso=now_iso,
             )
-            if clean_verdict == "pass":
-                wakes.extend(
-                    self._unblock_dependents_locked(
-                        completed_ticket_id=tid,
-                        actor=clean_actor,
-                        actor_peer_id=actor_peer_id,
-                        now_iso=now_iso,
-                    )
-                )
             self._conn.commit()
             ticket = self._serialize_ticket_locked(self._require_ticket_locked(tid), include_events=True)
 
@@ -1387,7 +1029,7 @@ class PenHQStore:
         resolution_md: str = "",
         expected_version: int | None = None,
     ) -> tuple[dict[str, Any], list[WakeIntent]]:
-        """Close a work/bug/review ticket directly as done (unless an independent checker is required)."""
+        """Close a ticket directly as done (unless an independent checker is assigned)."""
         clean_actor = clean_handle(actor, field_name="actor")
         now_iso = utc_iso()
         wakes: list[WakeIntent] = []
@@ -1400,14 +1042,6 @@ class PenHQStore:
                 raise ConflictError(
                     f"Ticket T-{tid} is already {row['status']}", current=self._serialize_ticket_locked(row)
                 )
-            if row["status"] == "blocked_human":
-                raise ForbiddenError(f"Ticket T-{tid} requires human decision via approve endpoint")
-            unmet = self._unmet_dependencies_locked([int(x) for x in json.loads(row["depends_on_json"])])
-            if unmet:
-                raise ConflictError(
-                    f"Ticket T-{tid} is still blocked by unfinished dependencies: {', '.join(unmet)}",
-                    current=self._serialize_ticket_locked(row),
-                )
             if row["checker"] and row["checker"] != clean_actor:
                 raise ForbiddenError(
                     f"Ticket T-{tid} has designated checker @{row['checker']}; submit for review instead of self-closing"
@@ -1416,7 +1050,7 @@ class PenHQStore:
             self._conn.execute(
                 """
                 UPDATE tickets
-                SET status = 'done', resolution_md = ?, closed_at = ?, lease_expires_at = NULL,
+                SET status = 'done', resolution_md = ?, closed_at = ?,
                     version = version + 1, updated_at = ?
                 WHERE id = ?
                 """,
@@ -1429,14 +1063,6 @@ class PenHQStore:
                 event_type="done",
                 body_md=clean_res,
                 now_iso=now_iso,
-            )
-            wakes.extend(
-                self._unblock_dependents_locked(
-                    completed_ticket_id=tid,
-                    actor=clean_actor,
-                    actor_peer_id=actor_peer_id,
-                    now_iso=now_iso,
-                )
             )
             self._conn.commit()
             ticket = self._serialize_ticket_locked(self._require_ticket_locked(tid), include_events=True)
@@ -1478,7 +1104,7 @@ class PenHQStore:
             self._conn.execute(
                 """
                 UPDATE tickets
-                SET status = 'canceled', resolution_md = ?, closed_at = ?, lease_expires_at = NULL,
+                SET status = 'canceled', resolution_md = ?, closed_at = ?,
                     version = version + 1, updated_at = ?
                 WHERE id = ?
                 """,
@@ -1537,18 +1163,26 @@ class PenHQStore:
             effective_checker = clean_checker if clean_checker is not None else row["checker"]
             if effective_checker and clean_assignee == effective_checker:
                 raise ValidationError("checker must be different from assignee (owner != checker)")
-            if row["claimed_by"] and effective_checker and row["claimed_by"] == effective_checker:
-                raise ValidationError("checker must be different from claimed_by (owner != checker)")
 
             prev_assignee = row["assignee"]
+            next_status = str(row["status"])
+            next_claimed_by = row["claimed_by"]
+            next_claimed_peer_id = row["claimed_peer_id"]
+            if prev_assignee != clean_assignee and next_status in ("in_progress", "in_review"):
+                next_status = "open"
+                next_claimed_by = None
+                next_claimed_peer_id = None
+            elif next_claimed_by and effective_checker and next_claimed_by == effective_checker:
+                raise ValidationError("checker must be different from claimed_by (owner != checker)")
+
             self._conn.execute(
                 """
                 UPDATE tickets
-                SET assignee = ?, checker = ?, stale_nudged_at = NULL,
+                SET status = ?, assignee = ?, checker = ?, claimed_by = ?, claimed_peer_id = ?,
                     version = version + 1, updated_at = ?
                 WHERE id = ?
                 """,
-                (clean_assignee, effective_checker, now_iso, tid),
+                (next_status, clean_assignee, effective_checker, next_claimed_by, next_claimed_peer_id, now_iso, tid),
             )
             self._record_ticket_event_locked(
                 ticket_id=tid,
@@ -1563,9 +1197,7 @@ class PenHQStore:
             ticket = self._serialize_ticket_locked(self._require_ticket_locked(tid), include_events=True)
 
         wakes: list[WakeIntent] = []
-        if clean_assignee != clean_actor and (
-            not ticket["blocked_by"] or ticket["kind"] == "human_approval" or ticket["priority"] == "urgent"
-        ):
+        if clean_assignee != clean_actor:
             wakes.append(
                 WakeIntent(
                     target_handle=clean_assignee,
@@ -1575,158 +1207,6 @@ class PenHQStore:
                     ticket_id=tid,
                     urgent=(ticket["priority"] == "urgent"),
                     summary=f"{ticket['ref']} assigned to @{clean_assignee} by @{clean_actor}: {ticket['title']}",
-                )
-            )
-        return ticket, wakes
-
-    def escalate_to_human(
-        self,
-        *,
-        ref: str | int,
-        actor: str,
-        actor_peer_id: str,
-        human_handle: str,
-        reason_md: str,
-        options: list[str] | None = None,
-        expected_version: int | None = None,
-    ) -> tuple[dict[str, Any], list[WakeIntent]]:
-        clean_actor = clean_handle(actor, field_name="actor")
-        clean_human = clean_handle(human_handle, field_name="human_handle")
-        clean_reason = _require_str(reason_md, "reason_md", max_len=8000)
-        clean_opts = _clean_str_list(options, "options", max_items=6, max_len=80)
-        if len(clean_opts) < 2:
-            clean_opts = ["approve", "reject"]
-        now_iso = utc_iso()
-        with self._lock:
-            row = self._require_ticket_locked(ref)
-            self._check_expected_version_locked(row, expected_version)
-            tid = int(row["id"])
-            if row["status"] in ("done", "canceled"):
-                raise ConflictError(
-                    f"Ticket T-{tid} is already {row['status']}", current=self._serialize_ticket_locked(row)
-                )
-            self._conn.execute(
-                """
-                UPDATE tickets
-                SET status = 'blocked_human', assignee = ?, options_json = ?,
-                    lease_expires_at = NULL, stale_nudged_at = NULL,
-                    version = version + 1, updated_at = ?
-                WHERE id = ?
-                """,
-                (clean_human, json.dumps(clean_opts), now_iso, tid),
-            )
-            self._record_ticket_event_locked(
-                ticket_id=tid,
-                actor=clean_actor,
-                actor_peer_id=actor_peer_id,
-                event_type="escalated",
-                body_md=clean_reason,
-                meta={"human": clean_human, "options": clean_opts},
-                now_iso=now_iso,
-            )
-            self._conn.commit()
-            ticket = self._serialize_ticket_locked(self._require_ticket_locked(tid), include_events=True)
-
-        wakes = [
-            WakeIntent(
-                target_handle=clean_human,
-                reason="human_approval_requested",
-                project_slug=ticket["project"],
-                ticket_ref=ticket["ref"],
-                ticket_id=tid,
-                urgent=(ticket["priority"] == "urgent"),
-                summary=f"{ticket['ref']} escalated to @{clean_human} by @{clean_actor}: {ticket['title']}",
-            )
-        ]
-        return ticket, wakes
-
-    def resolve_human_decision(
-        self,
-        *,
-        ref: str | int,
-        actor: str,
-        actor_peer_id: str,
-        actor_is_human_or_owner: bool,
-        option: str,
-        notes_md: str = "",
-        reopen_to: str | None = None,
-        expected_version: int | None = None,
-    ) -> tuple[dict[str, Any], list[WakeIntent]]:
-        if not actor_is_human_or_owner:
-            raise ForbiddenError("Only human/owner members can resolve human approval escalations")
-        clean_actor = clean_handle(actor, field_name="actor")
-        clean_option = _require_str(option, "option", max_len=80)
-        clean_reopen = clean_optional_handle(reopen_to, field_name="reopen_to")
-        now_iso = utc_iso()
-        wakes: list[WakeIntent] = []
-
-        with self._lock:
-            row = self._require_ticket_locked(ref)
-            self._check_expected_version_locked(row, expected_version)
-            tid = int(row["id"])
-            if row["status"] != "blocked_human":
-                raise ConflictError(
-                    f"Ticket T-{tid} is not in 'blocked_human' status (current: {row['status']})",
-                    current=self._serialize_ticket_locked(row),
-                )
-            opts = json.loads(row["options_json"])
-            if opts and clean_option not in opts:
-                raise ValidationError(f"option must be one of {opts}")
-
-            clean_notes = notes_md.strip()[:8000]
-            if row["kind"] == "human_approval" and clean_reopen is None:
-                self._conn.execute(
-                    """
-                    UPDATE tickets
-                    SET status = 'done', decision_option = ?, resolution_md = ?,
-                        closed_at = ?, version = version + 1, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (clean_option, clean_notes or f"Decision: {clean_option}", now_iso, now_iso, tid),
-                )
-            else:
-                next_assignee = clean_reopen or row["claimed_by"] or row["requester"]
-                self._conn.execute(
-                    """
-                    UPDATE tickets
-                    SET status = 'open', decision_option = ?, assignee = ?,
-                        stale_nudged_at = NULL, version = version + 1, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (clean_option, next_assignee, now_iso, tid),
-                )
-            self._record_ticket_event_locked(
-                ticket_id=tid,
-                actor=clean_actor,
-                actor_peer_id=actor_peer_id,
-                event_type="human_decision",
-                body_md=clean_notes,
-                meta={"option": clean_option, "reopen_to": clean_reopen},
-                now_iso=now_iso,
-            )
-            if row["kind"] == "human_approval" and clean_reopen is None:
-                wakes.extend(
-                    self._unblock_dependents_locked(
-                        completed_ticket_id=tid,
-                        actor=clean_actor,
-                        actor_peer_id=actor_peer_id,
-                        now_iso=now_iso,
-                    )
-                )
-            self._conn.commit()
-            ticket = self._serialize_ticket_locked(self._require_ticket_locked(tid), include_events=True)
-
-        targets = {h for h in (ticket["requester"], ticket["assignee"]) if h and h != clean_actor}
-        for target in sorted(targets):
-            wakes.append(
-                WakeIntent(
-                    target_handle=target,
-                    reason="human_decision_resolved",
-                    project_slug=ticket["project"],
-                    ticket_ref=ticket["ref"],
-                    ticket_id=tid,
-                    urgent=True,
-                    summary=f"{ticket['ref']} decided ({clean_option}) by @{clean_actor}: {ticket['title']}",
                 )
             )
         return ticket, wakes
@@ -1778,102 +1258,6 @@ class PenHQStore:
             for t in sorted(targets)
         ]
         return ticket, wakes
-
-    def sweep_stale_tickets(self, *, now_ts: float | None = None) -> list[WakeIntent]:
-        """Reclaim expired leases and send a single reminder wake for stale in_review tickets.
-
-        Unclaimed `open` backlog tickets stay in the assignee's sticky inbox without firing
-        periodic `ticket_stale` wakes.
-        """
-        ts = now_ts if now_ts is not None else time.time()
-        now_iso = utc_iso(ts)
-        wakes: list[WakeIntent] = []
-
-        with self._lock:
-            # 1. Expire stale claimed leases back to open and notify assignee/requester.
-            expired = self._conn.execute(
-                """
-                SELECT * FROM tickets
-                WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
-                """,
-                (ts,),
-            ).fetchall()
-            for row in expired:
-                tid = int(row["id"])
-                prev_owner = row["claimed_by"]
-                self._conn.execute(
-                    """
-                    UPDATE tickets
-                    SET status = 'open', claimed_by = NULL, claimed_peer_id = NULL,
-                        lease_expires_at = NULL, stale_nudged_at = ?,
-                        version = version + 1, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (ts, now_iso, tid),
-                )
-                self._record_ticket_event_locked(
-                    ticket_id=tid,
-                    actor="system",
-                    actor_peer_id="system",
-                    event_type="stale_reminder",
-                    body_md=f"Lease expired for @{prev_owner}; ticket returned to open.",
-                    now_iso=now_iso,
-                )
-                for target in sorted({h for h in (prev_owner, row["requester"]) if h}):
-                    wakes.append(
-                        WakeIntent(
-                            target_handle=target,
-                            reason="lease_expired",
-                            project_slug=str(row["project_slug"]),
-                            ticket_ref=f"T-{tid}",
-                            ticket_id=tid,
-                            summary=f"Lease expired on T-{tid}: {row['title']}",
-                        )
-                    )
-
-            # 2. Nudge in_review tickets untouched beyond stale_after_s (once per stale window).
-            # Unclaimed `open` backlog/deferred tickets are intentionally excluded so they do not
-            # repeatedly wake assignees on a timer.
-            review_rows = self._conn.execute(
-                """
-                SELECT * FROM tickets
-                WHERE status = 'in_review' AND stale_nudged_at IS NULL
-                """
-            ).fetchall()
-            for row in review_rows:
-                tid = int(row["id"])
-                dep_ids = [int(x) for x in json.loads(row["depends_on_json"])]
-                if self._unmet_dependencies_locked(dep_ids):
-                    continue
-                updated_ts = calendar.timegm(time.strptime(row["updated_at"], "%Y-%m-%dT%H:%M:%SZ"))
-                if ts - updated_ts < int(row["stale_after_s"]):
-                    continue
-                target = str(row["checker"] or "")
-                if not target:
-                    continue
-                self._conn.execute("UPDATE tickets SET stale_nudged_at = ? WHERE id = ?", (ts, tid))
-                self._record_ticket_event_locked(
-                    ticket_id=tid,
-                    actor="system",
-                    actor_peer_id="system",
-                    event_type="stale_reminder",
-                    body_md=f"Review reminder sent to @{target} after {row['stale_after_s']}s untouched.",
-                    now_iso=now_iso,
-                )
-                wakes.append(
-                    WakeIntent(
-                        target_handle=target,
-                        reason="ticket_stale",
-                        project_slug=str(row["project_slug"]),
-                        ticket_ref=f"T-{tid}",
-                        ticket_id=tid,
-                        summary=f"Stale review reminder for T-{tid}: {row['title']}",
-                    )
-                )
-
-            if expired or wakes:
-                self._conn.commit()
-        return wakes
 
     # ------------------------------------------------------------------
     # Decisions (D-n)
@@ -1971,7 +1355,6 @@ class PenHQStore:
             "project": row["project_slug"],
             "seq": int(row["seq"]),
             "author": row["author"],
-            "kind": row["kind"],
             "body_md": row["body_md"],
             "to": json.loads(row["to_json"]),
             "ticket_ref": f"T-{row['ticket_id']}" if row["ticket_id"] is not None else None,
@@ -1984,14 +1367,10 @@ class PenHQStore:
         project_slug: str,
         actor: str,
         body_md: str,
-        kind: str = "note",
         to: list[str] | None = None,
         ticket_ref: str | None = None,
     ) -> tuple[dict[str, Any], list[WakeIntent]]:
         clean_actor = clean_handle(actor, field_name="actor")
-        clean_kind = kind.strip().lower()
-        if clean_kind not in VALID_LOG_KINDS:
-            raise ValidationError(f"kind must be one of {sorted(VALID_LOG_KINDS)}")
         clean_body = _require_str(body_md, "body_md", max_len=65536)
         clean_to = list(dict.fromkeys(clean_handle(h, field_name="to[]") for h in (to or [])))
         now_iso = utc_iso()
@@ -2007,10 +1386,10 @@ class PenHQStore:
             )
             cur = self._conn.execute(
                 """
-                INSERT INTO log_entries (project_slug, seq, author, kind, body_md, to_json, ticket_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO log_entries (project_slug, seq, author, body_md, to_json, ticket_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (proj["slug"], seq, clean_actor, clean_kind, clean_body, json.dumps(clean_to), tid, now_iso),
+                (proj["slug"], seq, clean_actor, clean_body, json.dumps(clean_to), tid, now_iso),
             )
             entry_id = int(cur.lastrowid)
             self._fts_upsert(
@@ -2018,7 +1397,7 @@ class PenHQStore:
                 entity_type="log",
                 project_slug=proj["slug"],
                 ref=f"#{seq}",
-                title=f"{proj['slug']} #{seq} ({clean_kind}) by @{clean_actor}",
+                title=f"{proj['slug']} #{seq} by @{clean_actor}",
                 body=clean_body,
             )
             self._conn.commit()
@@ -2105,7 +1484,7 @@ class PenHQStore:
                 for r in self._conn.execute(
                     f"""
                     SELECT * FROM tickets
-                    WHERE assignee = ? AND status IN ('open', 'claimed') {proj_clause}
+                    WHERE assignee = ? AND status IN ('open', 'in_progress') {proj_clause}
                     ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, id ASC
                     """,
                     [h, *base_params],
@@ -2122,31 +1501,19 @@ class PenHQStore:
                     [h, *base_params],
                 ).fetchall()
             ]
-            human_queue = [
-                self._serialize_ticket_locked(r)
-                for r in self._conn.execute(
-                    f"""
-                    SELECT * FROM tickets
-                    WHERE status = 'blocked_human' AND (assignee = ? OR assignee IS NULL) {proj_clause}
-                    ORDER BY id ASC
-                    """,
-                    [h, *base_params],
-                ).fetchall()
-            ]
             waiting_on_others = [
                 self._serialize_ticket_locked(r)
                 for r in self._conn.execute(
                     f"""
                     SELECT * FROM tickets
                     WHERE requester = ? AND status NOT IN ('done', 'canceled')
-                      AND (assignee IS NULL OR assignee != ?) {proj_clause}
+                      AND assignee != ? {proj_clause}
                     ORDER BY id ASC
                     """,
                     [h, h, *base_params],
                 ).fetchall()
             ]
 
-            # Unread log mentions since cursor
             proj_rows = (
                 [self._require_project_locked(clean_proj)]
                 if clean_proj
@@ -2175,13 +1542,11 @@ class PenHQStore:
                 "handle": h,
                 "assigned_tickets": assigned,
                 "review_requests": reviews,
-                "human_approvals": human_queue,
                 "waiting_on_others": waiting_on_others,
                 "unread_log_mentions": unread_mentions,
                 "counts": {
                     "assigned": len(assigned),
                     "reviews": len(reviews),
-                    "human_approvals": len(human_queue),
                     "waiting_on_others": len(waiting_on_others),
                     "unread_mentions": len(unread_mentions),
                 },
@@ -2192,7 +1557,6 @@ class PenHQStore:
     # ------------------------------------------------------------------
     def search(self, query: str, *, project_slug: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         clean_q = _require_str(query, "query", max_len=200)
-        # Escape FTS5 operators by quoting individual tokens safely.
         tokens = [t.replace('"', "") for t in clean_q.split() if t.strip()]
         if not tokens:
             return []
@@ -2225,92 +1589,6 @@ class PenHQStore:
                     (fts_query, lim),
                 ).fetchall()
             return [dict(r) for r in rows]
-
-    # ------------------------------------------------------------------
-    # Content-addressed artifacts (>44 KB specs, logs, screenshots)
-    # ------------------------------------------------------------------
-    def store_artifact(
-        self,
-        *,
-        project_slug: str,
-        filename: str,
-        content_type: str,
-        data: bytes,
-        uploaded_by: str,
-        ticket_ref: str | None = None,
-    ) -> dict[str, Any]:
-        if len(data) == 0:
-            raise ValidationError("Artifact body must not be empty")
-        if len(data) > MAX_ARTIFACT_BYTES:
-            raise PayloadTooLargeError(f"Artifact exceeds {MAX_ARTIFACT_BYTES} byte limit")
-        clean_name = filename.strip()
-        if not SAFE_FILENAME_RE.fullmatch(clean_name):
-            raise ValidationError(f"Unsafe artifact filename: {filename!r}")
-        clean_ct = content_type.strip() or "application/octet-stream"
-        if not SAFE_CONTENT_TYPE_RE.fullmatch(clean_ct):
-            raise ValidationError(f"Invalid content_type: {content_type!r}")
-        clean_actor = clean_handle(uploaded_by, field_name="uploaded_by")
-        digest = hashlib.sha256(data).hexdigest()
-        art_id = uuid.uuid4().hex
-        now_iso = utc_iso()
-
-        with self._lock:
-            proj = self._require_project_locked(project_slug)
-            tid = parse_ticket_ref(ticket_ref) if ticket_ref else None
-            if tid is not None:
-                self._require_ticket_locked(tid)
-            row = self._conn.execute("SELECT COALESCE(SUM(byte_len), 0) AS total FROM artifacts").fetchone()
-            total_bytes = int(row["total"]) if row else 0
-            if total_bytes + len(data) > MAX_TOTAL_ARTIFACT_BYTES:
-                raise PayloadTooLargeError("Artifact store quota exceeded")
-
-            blob_dir = self.artifacts_dir / digest[:2]
-            blob_dir.mkdir(parents=True, exist_ok=True)
-            blob_path = blob_dir / digest
-            if not blob_path.exists():
-                fd, tmp_name = tempfile.mkstemp(dir=str(blob_dir), prefix=".art.")
-                try:
-                    with os.fdopen(fd, "wb") as fh:
-                        fh.write(data)
-                        fh.flush()
-                        os.fsync(fh.fileno())
-                    os.chmod(tmp_name, 0o600)
-                    os.replace(tmp_name, blob_path)
-                finally:
-                    if os.path.exists(tmp_name):
-                        os.unlink(tmp_name)
-
-            self._conn.execute(
-                """
-                INSERT INTO artifacts (id, sha256, project_slug, ticket_id, filename, content_type, byte_len, uploaded_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (art_id, digest, proj["slug"], tid, clean_name, clean_ct, len(data), clean_actor, now_iso),
-            )
-            self._conn.commit()
-            return {
-                "id": art_id,
-                "sha256": digest,
-                "project": proj["slug"],
-                "ticket_ref": f"T-{tid}" if tid is not None else None,
-                "filename": clean_name,
-                "content_type": clean_ct,
-                "byte_len": len(data),
-                "uploaded_by": clean_actor,
-                "created_at": now_iso,
-            }
-
-    def read_artifact(self, artifact_id: str) -> tuple[dict[str, Any], bytes]:
-        clean_id = _require_str(artifact_id, "artifact_id", max_len=64)
-        with self._lock:
-            row = self._conn.execute("SELECT * FROM artifacts WHERE id = ?", (clean_id,)).fetchone()
-            if row is None:
-                raise NotFoundError(f"Artifact '{clean_id}' not found")
-            meta = dict(row)
-        blob_path = self.artifacts_dir / meta["sha256"][:2] / meta["sha256"]
-        if not blob_path.is_file():
-            raise NotFoundError(f"Artifact blob for '{clean_id}' missing on disk")
-        return meta, blob_path.read_bytes()
 
     # ------------------------------------------------------------------
     # Wake audit log

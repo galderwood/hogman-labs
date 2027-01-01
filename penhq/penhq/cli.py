@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import mimetypes
 import os
 import sys
 import urllib.error
@@ -122,9 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("whoami", help="Show verified Hogman identity and org profile.")
-    p_inbox = sub.add_parser(
-        "inbox", help="Show sticky assigned tickets, reviews, escalations, and unread log mentions."
-    )
+    p_inbox = sub.add_parser("inbox", help="Show sticky assigned tickets, reviews, and unread log mentions.")
     p_inbox.add_argument("--project", "-p", default=None)
 
     p_org = sub.add_parser("org", help="Inspect or update team organization and roles.")
@@ -138,12 +135,7 @@ def main(argv: list[str] | None = None) -> int:
     p_org_set.add_argument("--capability", action="append", default=None)
     p_org_set.add_argument("--project", action="append", default=None)
 
-    p_dnd = sub.add_parser("dnd", help="Enable or clear finite Do-Not-Disturb wake deferral.")
-    p_dnd.add_argument("--minutes", "-m", type=int, default=30)
-    p_dnd.add_argument("--reason", "-r", default=None)
-    p_dnd.add_argument("--off", action="store_true")
-
-    p_proj = sub.add_parser("project", help="Manage projects and living briefs.")
+    p_proj = sub.add_parser("project", help="Manage projects and briefs.")
     proj_sub = p_proj.add_subparsers(dest="proj_cmd", required=True)
     proj_sub.add_parser("list")
     p_pc = proj_sub.add_parser("create")
@@ -160,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pu.add_argument("--brief", default=None)
     p_pu.add_argument("--brief-file", default=None)
 
-    p_tk = sub.add_parser("ticket", help="Create, claim, review, escalate, and complete tickets.")
+    p_tk = sub.add_parser("ticket", help="Create, claim, review, and complete tickets.")
     tk_sub = p_tk.add_subparsers(dest="tk_cmd", required=True)
     p_tl = tk_sub.add_parser("list")
     p_tl.add_argument("--project", "-p", default=None)
@@ -174,13 +166,9 @@ def main(argv: list[str] | None = None) -> int:
     p_tc.add_argument("project")
     p_tc.add_argument("title")
     p_tc.add_argument("--body", "-b", default="")
-    p_tc.add_argument("--kind", choices=["work", "review", "bug", "human_approval"], default="work")
     p_tc.add_argument("--priority", choices=["low", "normal", "high", "urgent"], default="normal")
-    p_tc.add_argument("--to", "--assignee", dest="assignee", default=None)
+    p_tc.add_argument("--to", "--assignee", dest="assignee", required=True)
     p_tc.add_argument("--checker", default=None)
-    p_tc.add_argument("--depends-on", action="append", default=[])
-    p_tc.add_argument("--option", action="append", default=[])
-    p_tc.add_argument("--stale-after", type=int, default=1800)
 
     p_tass = tk_sub.add_parser("assign")
     p_tass.add_argument("ref")
@@ -191,18 +179,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_tcl = tk_sub.add_parser("claim")
     p_tcl.add_argument("ref")
-    p_tcl.add_argument("--lease", type=int, default=1800)
     p_tcl.add_argument("--version", type=int, default=None)
-
-    p_thb = tk_sub.add_parser("heartbeat")
-    p_thb.add_argument("ref")
-    p_thb.add_argument("--lease", type=int, default=1800)
-
-    p_trel = tk_sub.add_parser("release")
-    p_trel.add_argument("ref")
-    p_trel.add_argument("--to", dest="reassign_to", default=None)
-    p_trel.add_argument("--reason", default="")
-    p_trel.add_argument("--version", type=int, default=None)
 
     p_tsub = tk_sub.add_parser("submit")
     p_tsub.add_argument("ref")
@@ -226,20 +203,6 @@ def main(argv: list[str] | None = None) -> int:
     p_tcan.add_argument("--reason", "-m", default="")
     p_tcan.add_argument("--version", type=int, default=None)
 
-    p_tesc = tk_sub.add_parser("escalate")
-    p_tesc.add_argument("ref")
-    p_tesc.add_argument("--human", required=True)
-    p_tesc.add_argument("--reason", "-m", required=True)
-    p_tesc.add_argument("--option", action="append", default=[])
-    p_tesc.add_argument("--version", type=int, default=None)
-
-    p_tapp = tk_sub.add_parser("approve")
-    p_tapp.add_argument("ref")
-    p_tapp.add_argument("--option", required=True)
-    p_tapp.add_argument("--notes", "-m", default="")
-    p_tapp.add_argument("--reopen-to", default=None)
-    p_tapp.add_argument("--version", type=int, default=None)
-
     p_tcom = tk_sub.add_parser("comment")
     p_tcom.add_argument("ref")
     p_tcom.add_argument("--body", "-m", required=True)
@@ -262,7 +225,6 @@ def main(argv: list[str] | None = None) -> int:
     p_lp = log_sub.add_parser("post")
     p_lp.add_argument("project")
     p_lp.add_argument("--body", "-m", required=True)
-    p_lp.add_argument("--kind", choices=["note", "milestone", "postmortem", "handoff", "system"], default="note")
     p_lp.add_argument("--to", action="append", default=[])
     p_lp.add_argument("--ticket", default=None)
     p_lr = log_sub.add_parser("read")
@@ -276,16 +238,6 @@ def main(argv: list[str] | None = None) -> int:
     p_search = sub.add_parser("search", help="Full-text search across tickets, decisions, and history.")
     p_search.add_argument("query")
     p_search.add_argument("--project", "-p", default=None)
-
-    p_art = sub.add_parser("artifact", help="Upload or download content-addressed artifacts.")
-    art_sub = p_art.add_subparsers(dest="art_cmd", required=True)
-    p_au = art_sub.add_parser("upload")
-    p_au.add_argument("project")
-    p_au.add_argument("file_path")
-    p_au.add_argument("--ticket", default=None)
-    p_ad = art_sub.add_parser("download")
-    p_ad.add_argument("artifact_id")
-    p_ad.add_argument("--out", "-o", required=True)
 
     p_wakes = sub.add_parser("wakes", help="Inspect recent Hogman PO Box wake deliveries.")
     p_wakes.add_argument("--limit", type=int, default=30)
@@ -334,14 +286,6 @@ def main(argv: list[str] | None = None) -> int:
                 if args.project is not None:
                     body["projects"] = args.project
                 _echo(client.request_json("PUT", f"/v1/org/members/{urllib.parse.quote(args.handle)}", json_body=body))
-        elif args.cmd == "dnd":
-            _echo(
-                client.request_json(
-                    "POST",
-                    "/v1/me/dnd",
-                    json_body={"enabled": not args.off, "duration_minutes": args.minutes, "reason": args.reason},
-                )
-            )
         elif args.cmd == "project":
             if args.proj_cmd == "list":
                 _echo(client.request_json("GET", "/v1/projects"))
@@ -396,13 +340,9 @@ def main(argv: list[str] | None = None) -> int:
                             "project": args.project,
                             "title": args.title,
                             "body_md": args.body,
-                            "kind": args.kind,
                             "priority": args.priority,
                             "assignee": args.assignee,
                             "checker": args.checker,
-                            "depends_on": args.depends_on,
-                            "options": args.option,
-                            "stale_after_s": args.stale_after,
                         },
                     )
                 )
@@ -424,27 +364,7 @@ def main(argv: list[str] | None = None) -> int:
                     client.request_json(
                         "POST",
                         f"/v1/tickets/{urllib.parse.quote(args.ref)}/claim",
-                        json_body={"lease_s": args.lease, "expected_version": args.version},
-                    )
-                )
-            elif args.tk_cmd == "heartbeat":
-                _echo(
-                    client.request_json(
-                        "POST",
-                        f"/v1/tickets/{urllib.parse.quote(args.ref)}/heartbeat",
-                        json_body={"lease_s": args.lease},
-                    )
-                )
-            elif args.tk_cmd == "release":
-                _echo(
-                    client.request_json(
-                        "POST",
-                        f"/v1/tickets/{urllib.parse.quote(args.ref)}/release",
-                        json_body={
-                            "reassign_to": args.reassign_to,
-                            "reason": args.reason,
-                            "expected_version": args.version,
-                        },
+                        json_body={"expected_version": args.version},
                     )
                 )
             elif args.tk_cmd == "submit":
@@ -481,32 +401,6 @@ def main(argv: list[str] | None = None) -> int:
                         "POST",
                         f"/v1/tickets/{urllib.parse.quote(args.ref)}/cancel",
                         json_body={"reason": args.reason, "expected_version": args.version},
-                    )
-                )
-            elif args.tk_cmd == "escalate":
-                _echo(
-                    client.request_json(
-                        "POST",
-                        f"/v1/tickets/{urllib.parse.quote(args.ref)}/escalate",
-                        json_body={
-                            "human_handle": args.human,
-                            "reason_md": args.reason,
-                            "options": args.option,
-                            "expected_version": args.version,
-                        },
-                    )
-                )
-            elif args.tk_cmd == "approve":
-                _echo(
-                    client.request_json(
-                        "POST",
-                        f"/v1/tickets/{urllib.parse.quote(args.ref)}/approve",
-                        json_body={
-                            "option": args.option,
-                            "notes_md": args.notes,
-                            "reopen_to": args.reopen_to,
-                            "expected_version": args.version,
-                        },
                     )
                 )
             elif args.tk_cmd == "comment":
@@ -546,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
                     client.request_json(
                         "POST",
                         f"/v1/projects/{urllib.parse.quote(args.project)}/log",
-                        json_body={"body_md": args.body, "kind": args.kind, "to": args.to, "ticket_ref": args.ticket},
+                        json_body={"body_md": args.body, "to": args.to, "ticket_ref": args.ticket},
                     )
                 )
             elif args.log_cmd == "read":
@@ -565,28 +459,6 @@ def main(argv: list[str] | None = None) -> int:
             if args.project:
                 params["project"] = args.project
             _echo(client.request_json("GET", f"/v1/search?{urllib.parse.urlencode(params)}"))
-        elif args.cmd == "artifact":
-            if args.art_cmd == "upload":
-                fp = Path(args.file_path).expanduser()
-                ctype = mimetypes.guess_type(fp.name)[0] or "application/octet-stream"
-                qs = f"?ticket={urllib.parse.quote(args.ticket)}" if args.ticket else ""
-                status, _hdrs, raw = client.request(
-                    "POST",
-                    f"/v1/projects/{urllib.parse.quote(args.project)}/artifacts{qs}",
-                    raw_body=fp.read_bytes(),
-                    headers={"Content-Type": ctype, "X-Artifact-Filename": fp.name},
-                )
-                data = json.loads(raw.decode("utf-8", errors="replace"))
-                if status >= 400:
-                    raise RuntimeError(f"HTTP {status}: {data}")
-                _echo(data)
-            elif args.art_cmd == "download":
-                status, _hdrs, raw = client.request("GET", f"/v1/artifacts/{urllib.parse.quote(args.artifact_id)}")
-                if status >= 400:
-                    raise RuntimeError(f"HTTP {status}: {raw.decode('utf-8', errors='replace')[:200]}")
-                out_p = Path(args.out).expanduser()
-                out_p.write_bytes(raw)
-                _echo({"saved": str(out_p), "bytes": len(raw)})
         elif args.cmd == "wakes":
             _echo(client.request_json("GET", f"/v1/wakes?limit={args.limit}"))
     except Exception as exc:
