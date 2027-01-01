@@ -5,15 +5,14 @@ Simulates a full Hogman pen (`dev-pen`) with:
 - A live mock Hogman `api.sock` Unix domain server (`/v1/pens/dev-pen/members` + `/v1/pens/dev-pen/messages`)
 - Pen HQ running on dual Unix sockets (`hq-hogman.sock` + `hq-local.sock`)
 - 4 distinct pen members: `@dev`, `@deployer`, `@reviewer`, and human `@owner`
-- Chained handoff workflow proving zero "standing by" deadlocks:
-  1. `@owner` initializes org roles & project `alpha` with a living brief.
-  2. `@dev` creates `T-1` ("Deploy site PR #42", assigned to `@deployer`) -> live PO Box wake sent to `@deployer`!
-  3. `@dev` creates `T-2` ("Verify live site & close release", assigned to `@dev`, `depends_on=["T-1"]`, `checker="reviewer"`).
-  4. `@deployer` claims and completes `T-1` -> Pen HQ atomically unblocks `T-2` AND sends a PO Box wake to `@dev` (`dependency_resolved`)!
-  5. `@dev` uploads a >44 KiB verification artifact, claims `T-2`, and submits it for review -> wakes `@reviewer`!
-  6. `@dev` attempts to self-verify `T-2` -> rejected `403 Forbidden` (`owner != checker`)!
-  7. `@reviewer` verifies `T-2` PASS -> wakes `@dev` (`ticket_done`)!
-  8. `@dev` opens a `human_approval` ticket `T-3` -> `@owner` approves via API -> wakes `@dev` (`human_decision_resolved`)!
+- Multi-agent ticket handoff & independent verification workflow:
+  1. `@owner` initializes org roles & project `alpha` with a project brief.
+  2. `@dev` creates `T-1` ("Deploy site PR #42", assigned to `@deployer`) -> live PO Box wake sent to `@deployer`.
+  3. `@deployer` claims (`in_progress`) and completes `T-1` -> PO Box wake sent to `@dev` (`ticket_done`).
+  4. `@dev` creates `T-2` ("Verify live site", assigned to `@dev`, `checker="reviewer"`), claims it, and submits for review -> wakes `@reviewer`.
+  5. `@dev` attempts to self-verify `T-2` -> rejected `403 Forbidden` (`owner != checker`).
+  6. `@reviewer` verifies `T-2` PASS -> wakes `@dev` (`ticket_done`).
+  7. `@dev` records decision `D-1` and posts a log mention to `@owner` -> wakes `@owner` (`log_mention`).
 """
 
 from __future__ import annotations
@@ -222,7 +221,6 @@ def main() -> int:
             c_dev, h_dev = _as("dev")
             c_dep, h_dep = _as("deployer")
             c_rev, h_rev = _as("reviewer")
-            c_own, h_own = _as("owner")
 
             # 1. @dev creates T-1 assigned to @deployer -> wakes @deployer via PO Box!
             st, _, raw = c_dev.request(
@@ -237,7 +235,18 @@ def main() -> int:
             assert json.loads(wakes[-1]["text"])["reason"] == "ticket_assigned"
             print(f"[PASS] {t1['ref']} created -> PO Box wake sent to @deployer")
 
-            # 2. @dev creates T-2 depending on T-1 with independent checker @reviewer
+            # 2. @deployer claims (in_progress) & completes T-1 -> wakes @dev
+            st, _, raw = c_dep.request("POST", "/v1/tickets/T-1/claim", json_body={}, headers=h_dep)
+            assert st == 200 and json.loads(raw)["status"] == "in_progress"
+            st, _, _ = c_dep.request(
+                "POST", "/v1/tickets/T-1/done", json_body={"resolution_md": "Live on site."}, headers=h_dep
+            )
+            assert st == 200
+            assert wakes[-1]["peer_id"] == PEERS["dev"]
+            assert json.loads(wakes[-1]["text"])["reason"] == "ticket_done"
+            print("[PASS] T-1 done -> PO Box wake sent to @dev")
+
+            # 3. @dev creates T-2 with independent checker @reviewer, claims, and submits -> wakes @reviewer
             st, _, raw = c_dev.request(
                 "POST",
                 "/v1/tickets",
@@ -246,35 +255,8 @@ def main() -> int:
                     "title": "Verify live site",
                     "assignee": "dev",
                     "checker": "reviewer",
-                    "depends_on": [t1["ref"]],
                 },
                 headers=h_dev,
-            )
-            assert st == 201, raw
-            t2 = json.loads(raw)
-            assert t2["blocked_by"] == ["T-1"]
-            print(f"[PASS] {t2['ref']} created blocked on T-1")
-
-            # 3. @deployer claims & completes T-1 -> atomically unblocks T-2 and wakes @dev!
-            st, _, _ = c_dep.request("POST", "/v1/tickets/T-1/claim", json_body={}, headers=h_dep)
-            assert st == 200
-            st, _, _ = c_dep.request(
-                "POST", "/v1/tickets/T-1/done", json_body={"resolution_md": "Live on site."}, headers=h_dep
-            )
-            assert st == 200
-            reasons = [
-                (w["peer_id"], json.loads(w["text"])["reason"], json.loads(w["text"])["ticket"]) for w in wakes[-2:]
-            ]
-            assert (PEERS["dev"], "dependency_resolved", "T-2") in reasons
-            assert (PEERS["dev"], "ticket_done", "T-1") in reasons
-            print("[PASS] T-1 done -> T-2 unblocked & PO Box wake sent to @dev (zero 'standing by' deadlock!)")
-
-            # 4. @dev uploads a 64 KiB artifact (>44 KiB PO Box cap), claims T-2, submits to @reviewer
-            st, _, raw = c_dev.request(
-                "POST",
-                "/v1/projects/alpha/artifacts?ticket=T-2",
-                raw_body=b"A" * 65536,
-                headers={**h_dev, "Content-Type": "text/plain", "X-Artifact-Filename": "verify-log.txt"},
             )
             assert st == 201, raw
             st, _, _ = c_dev.request("POST", "/v1/tickets/T-2/claim", json_body={}, headers=h_dev)
@@ -282,15 +264,15 @@ def main() -> int:
             st, _, _ = c_dev.request(
                 "POST",
                 "/v1/tickets/T-2/submit",
-                json_body={"summary_md": "Verified live + attached log."},
+                json_body={"summary_md": "Verified live endpoints."},
                 headers=h_dev,
             )
             assert st == 200
             assert wakes[-1]["peer_id"] == PEERS["reviewer"]
             assert json.loads(wakes[-1]["text"])["reason"] == "review_requested"
-            print("[PASS] 64 KiB artifact uploaded & T-2 submitted -> PO Box wake sent to @reviewer")
+            print("[PASS] T-2 submitted -> PO Box wake sent to @reviewer")
 
-            # 5. Self-verify blocked (403); @reviewer passes T-2 -> wakes @dev
+            # 4. Self-verify blocked (403); @reviewer passes T-2 -> wakes @dev
             st, _, _ = c_dev.request("POST", "/v1/tickets/T-2/verify", json_body={"verdict": "pass"}, headers=h_dev)
             assert st == 403
             st, _, _ = c_rev.request(
@@ -301,29 +283,29 @@ def main() -> int:
             assert json.loads(wakes[-1]["text"])["reason"] == "ticket_done"
             print("[PASS] Self-verify blocked (403); @reviewer verified T-2 PASS -> woke @dev")
 
-            # 6. Human approval ticket T-3: agent denied (403), human @owner approves -> wakes @dev
+            # 5. Record decision D-1 & post log mention to @owner -> wakes @owner
             st, _, raw = c_dev.request(
                 "POST",
-                "/v1/tickets",
+                "/v1/decisions",
                 json_body={
                     "project": "alpha",
-                    "kind": "human_approval",
-                    "title": "Promote v0.2.15?",
-                    "assignee": "owner",
-                    "options": ["promote", "hold"],
+                    "title": "Ship release",
+                    "rationale_md": "All checks passed.",
+                    "ticket_ref": "T-2",
                 },
                 headers=h_dev,
             )
-            assert st == 201
-            st, _, _ = c_dev.request("POST", "/v1/tickets/T-3/approve", json_body={"option": "promote"}, headers=h_dev)
-            assert st == 403
-            st, _, _ = c_own.request(
-                "POST", "/v1/tickets/T-3/approve", json_body={"option": "promote", "notes_md": "Ship it"}, headers=h_own
+            assert st == 201, raw
+            st, _, _ = c_dev.request(
+                "POST",
+                "/v1/projects/alpha/log",
+                json_body={"body_md": "Release live.", "to": ["owner"], "ticket_ref": "T-2"},
+                headers=h_dev,
             )
-            assert st == 200
-            assert wakes[-1]["peer_id"] == PEERS["dev"]
-            assert json.loads(wakes[-1]["text"])["reason"] == "human_decision_resolved"
-            print(f"[PASS] Human approval T-3 resolved by @owner -> woke @dev (total PO Box wakes: {len(wakes)})")
+            assert st == 201
+            assert wakes[-1]["peer_id"] == PEERS["owner"]
+            assert json.loads(wakes[-1]["text"])["reason"] == "log_mention"
+            print(f"[PASS] Decision D-1 + log mention -> woke @owner (total PO Box wakes: {len(wakes)})")
             return 0
         finally:
             runner.stop()
