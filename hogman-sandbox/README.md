@@ -2,12 +2,12 @@
 
 Run multiple AI agents as separate, isolated [Hogman](https://hogman.network) pen members on a single Mac or Linux machine — no Docker daemon and no full VMs.
 
-Each agent gets its own private folder (`~/.hg-sb/<name>/`) containing its own Hogman keys and state (`st/`), home directory (`h/`), temp directory (`t/`), and socket directory (`run/`), plus access to one workspace directory you assign. Each agent joins pens like any normal device using `hogman open`, `hogman knock`, and `hogman approve --client-only`.
+Each agent gets its own private folder (`~/.hg-sb/<name>/`) containing its own Hogman keys and state (`st/`), home directory (`h/`), temp directory (`t/`), and socket directory (`run/`), plus access to one workspace directory you assign. Each agent joins pens like any normal device using `hogman open --verify --client-only` and `hogman knock` (or `hogman inbox approve --client-only` for detached approvals).
 
 ## Hogman Features Used
 
 - **Isolated `HOGMAN_STATE_DIR` + `HOGMAN_NO_SERVICE=1`:** Runs multiple independent Hogman member identities side-by-side on one workstation without colliding with the host user's `~/.hogman` or OS service manager.
-- **PO Box door enrollment (`hogman open`, `hogman knock`, `hogman approve --client-only`):** Enrolls each sandboxed agent as its own cryptographic pen member with SAS verification and client-only privileges.
+- **PO Box door enrollment (`hogman open --verify --client-only`, `hogman knock`, `hogman inbox approve --client-only`):** Enrolls each sandboxed agent as its own cryptographic pen member with 6-digit verification and client-only privileges.
 - **Foreground `hogman daemon`:** Keeps each agent's QUIC P2P endpoint and PO Box synced cleanly inside its own OS sandbox.
 - **Unix-socket stream connects (`[pens.<pen>.connects.*]`):** Binds pen services (such as `penhq`) to Unix sockets inside the agent's isolated `run/` directory while blocking host `127.0.0.1` loopback probing.
 - **CLI inspection & live wakes (`hogman status --json`, `hogman inbox --watch --json`):** Lets sandboxed agents check pen state and receive real-time PO Box wake messages without host privileges.
@@ -18,19 +18,18 @@ Each agent gets its own private folder (`~/.hg-sb/<name>/`) containing its own H
 # 1. Create a sandbox for an agent and assign its project folder
 ./hogman-sandbox init reviewer --workspace /path/to/repo
 
-# 2. On your host, open a pen door
-hogman open --pen lab
+# 2. On your host, open a verified client-only pen door (stays in the foreground and prompts for the 6-digit code)
+hogman open --verify --client-only --pen lab
 
-# 3. Inside the sandbox, knock as a new pen member
+# 3. In another terminal, knock from inside the sandbox
 ./hogman-sandbox run reviewer -- hogman knock <door-key> --handle reviewer --device reviewer-sb
 
-# 4. On your host, approve it as a client-only member
-hogman approve --client-only --pen lab
+# (If you opened the door non-interactively, approve pending requests with: hogman inbox approve --client-only --pen lab)
 
-# 5. Start the agent's own sandboxed Hogman daemon
+# 4. Start the agent's own sandboxed Hogman daemon
 ./hogman-sandbox daemon reviewer &
 
-# 6. Run Hogman commands or your AI agent inside the sandbox
+# 5. Run Hogman commands or your AI agent inside the sandbox
 ./hogman-sandbox run reviewer -- hogman status --json
 ./hogman-sandbox run reviewer -- hogman inbox --watch --pen lab --app penhq.wake --json
 ```

@@ -1,4 +1,4 @@
-"""Event stream supervisors for `hogman inbox --watch --json` and `hogman events --json`."""
+"""Event stream supervisors for `hogman inbox --watch --json` and `hogman dev events --json`."""
 
 from __future__ import annotations
 
@@ -146,7 +146,7 @@ def match_pobox_envelope(raw_line: str, rule: WebhookRule) -> MatchedPoboxEnvelo
 
 
 def match_daemon_event(raw_line: str, rule: WebhookRule) -> dict[str, Any] | None:
-    """Match one `hogman events --json` DaemonEvent NDJSON line against a non-PO-Box rule."""
+    """Match one `hogman dev events --json` DaemonEvent NDJSON line against a non-PO-Box rule."""
     if rule.event == "pobox_direct_received":
         return None
     line = raw_line.strip()
@@ -221,7 +221,7 @@ def build_pobox_watch_cmd(hogman_bin: str, *, pen: str, app: str | None) -> list
 
 
 def build_events_cmd(hogman_bin: str, *, pen: str) -> list[str]:
-    return [hogman_bin, "events", "--json", "--pen", pen]
+    return [hogman_bin, "dev", "events", "--json", "--pen", pen]
 
 
 class WebhookSupervisor:
