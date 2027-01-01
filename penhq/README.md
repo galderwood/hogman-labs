@@ -122,6 +122,17 @@ When `--wake-hook-handle` is provided, only those handles run the hook. When omi
 
 - **Prefer Unix sockets over localhost TCP:** `--hogman-socket` and `--local-socket` use owner-only (`0600`) Unix sockets inside `0700` directories. Localhost TCP (`--listen 127.0.0.1:8890`) is disabled by default unless you pass `--trust-loopback-identity-headers`, because any other process on the same machine can connect to localhost and forge identity headers. Only enable `--listen` on a dedicated host or container that does not run untrusted or co-located agent processes.
 
+## Upgrading an Existing Database
+
+If you are upgrading from an older `penhq` database that still has the removed columns/tables (`dnd_until`, `brief_version`, `tickets.kind`, `log_entries.kind`, `artifacts`, `claimed`/`blocked_human` statuses), stop `penhq` and run the migration script before starting the new server:
+
+```sh
+python3 penhq/scripts/migrate_trim.py --db /var/lib/penhq/penhq.sqlite --dry-run
+python3 penhq/scripts/migrate_trim.py --db /var/lib/penhq/penhq.sqlite
+```
+
+`migrate_trim.py` creates a verified `0600` online backup copy (`penhq.sqlite.bak-pre-trim` by default, refusing to overwrite an existing backup) before migrating inside a single transaction, maps `claimed` → `in_progress` and `blocked_human` → `open` (with a note in `body_md`, deleting zero rows), preserves all decisions/tickets/events/logs/FTS5/sequence counts, and verifies `PRAGMA foreign_key_check` + `PRAGMA integrity_check`. To roll back, stop `penhq`, replace `penhq.sqlite` with the backup (removing any stale `-wal`/`-shm` files), and start the previous revision.
+
 ## Running Tests
 
 ```sh

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import importlib.util
 import io
 import json
 import os
+import shutil
 import socket
 import socketserver
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -297,6 +300,92 @@ class TestPenHQStore(unittest.TestCase):
             {"verdict": "pass", "previous_status": "in_review", "status": "done"},
         )
         self.assertIn(("dev", "ticket_done"), {(w.target_handle, w.reason) for w in pass_wakes})
+
+    def test_reassignment_cannot_launder_prior_worker_into_checker(self) -> None:
+        # W (dev) creates, claims, and submits T-1 with independent checker reviewer
+        t1, _ = self.store.create_ticket(
+            project_slug="core",
+            title="Security-sensitive change",
+            actor="dev",
+            actor_peer_id=DEV_PEER,
+            assignee="dev",
+            checker="reviewer",
+        )
+        self.store.claim_ticket(ref=t1["ref"], actor="dev", actor_peer_id=DEV_PEER)
+        self.store.submit_for_review(
+            ref=t1["ref"], actor="dev", actor_peer_id=DEV_PEER, summary_md="W's implementation"
+        )
+
+        # Reassign to X (deployer): resets status -> open and clears claimed_by / claimed_peer_id
+        reassigned, _ = self.store.assign_ticket(
+            ref=t1["ref"], actor="alice", actor_peer_id=OWNER_PEER, assignee="deployer"
+        )
+        self.assertEqual(reassigned["status"], "open")
+        self.assertIsNone(reassigned["claimed_by"])
+
+        # Attempting to make prior worker W the checker via assign_ticket MUST fail with 403 ForbiddenError
+        with self.assertRaises(ForbiddenError):
+            self.store.assign_ticket(
+                ref=t1["ref"],
+                actor="alice",
+                actor_peer_id=OWNER_PEER,
+                assignee="deployer",
+                checker="dev",
+            )
+
+        # X claims and attempts to submit with prior worker W as checker -> 403 ForbiddenError
+        self.store.claim_ticket(ref=t1["ref"], actor="deployer", actor_peer_id=DEPLOY_PEER)
+        with self.assertRaises(ForbiddenError):
+            self.store.submit_for_review(
+                ref=t1["ref"],
+                actor="deployer",
+                actor_peer_id=DEPLOY_PEER,
+                checker="dev",
+                summary_md="Trying to launder W as checker",
+            )
+
+        # X submits to legitimate checker reviewer; W's peer_id STILL cannot verify even under reviewer's handle!
+        self.store.submit_for_review(
+            ref=t1["ref"],
+            actor="deployer",
+            actor_peer_id=DEPLOY_PEER,
+            checker="reviewer",
+            summary_md="Ready for independent check",
+        )
+        with self.assertRaises(ForbiddenError):
+            self.store.verify_ticket(ref=t1["ref"], actor="reviewer", actor_peer_id=DEV_PEER, verdict="pass")
+
+        # Defense-in-depth: even if checker were forced to W in SQLite, verify_ticket and complete_ticket reject W (403)
+        self.store._conn.execute("UPDATE tickets SET checker = 'dev' WHERE id = ?", (t1["id"],))
+        self.store._conn.commit()
+        with self.assertRaises(ForbiddenError):
+            self.store.verify_ticket(ref=t1["ref"], actor="dev", actor_peer_id=DEV_PEER, verdict="pass")
+        with self.assertRaises(ForbiddenError):
+            self.store.complete_ticket(ref=t1["ref"], actor="dev", actor_peer_id=DEV_PEER)
+
+        # Restoring legitimate checker reviewer allows independent verification to pass
+        self.store._conn.execute("UPDATE tickets SET checker = 'reviewer' WHERE id = ?", (t1["id"],))
+        self.store._conn.commit()
+        done_t1, _ = self.store.verify_ticket(
+            ref=t1["ref"], actor="reviewer", actor_peer_id=REVIEW_PEER, verdict="pass", notes_md="Independent pass"
+        )
+        self.assertEqual(done_t1["status"], "done")
+
+        # Control case: a requester who NEVER claimed or submitted CAN still verify someone else's work
+        t2, _ = self.store.create_ticket(
+            project_slug="core",
+            title="Requester reviews worker",
+            actor="dev",
+            actor_peer_id=DEV_PEER,
+            assignee="deployer",
+            checker="dev",
+        )
+        self.store.claim_ticket(ref=t2["ref"], actor="deployer", actor_peer_id=DEPLOY_PEER)
+        self.store.submit_for_review(
+            ref=t2["ref"], actor="deployer", actor_peer_id=DEPLOY_PEER, summary_md="Done by deployer"
+        )
+        done_t2, _ = self.store.verify_ticket(ref=t2["ref"], actor="dev", actor_peer_id=DEV_PEER, verdict="pass")
+        self.assertEqual(done_t2["status"], "done")
 
     def test_sticky_inbox_decisions_brief_and_search(self) -> None:
         # Sticky inbox vs log ack: log mention disappears on ack, assigned ticket stays!
@@ -748,6 +837,71 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
         )
         self.assertEqual(st, 409)
 
+        # HTTP regression: reassigning after W claims+submits cannot launder W into checker (403 on assign, submit, verify)
+        st, _, raw = hog.request(
+            "POST",
+            "/v1/tickets",
+            json_body={"project": "api", "title": "Laundering test", "assignee": "dev", "checker": "reviewer"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 201)
+        t2_ref = json.loads(raw)["ref"]
+        st, _, _ = hog.request(
+            "POST", f"/v1/tickets/{t2_ref}/claim", json_body={}, headers={"X-Hogman-Peer-Id": DEV_PEER}
+        )
+        self.assertEqual(st, 200)
+        st, _, _ = hog.request(
+            "POST",
+            f"/v1/tickets/{t2_ref}/submit",
+            json_body={"summary_md": "W wrote this"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 200)
+        st, _, _ = hog.request(
+            "POST",
+            f"/v1/tickets/{t2_ref}/assign",
+            json_body={"assignee": "deployer"},
+            headers={"X-Hogman-Peer-Id": OWNER_PEER},
+        )
+        self.assertEqual(st, 200)
+        # Assigning W as checker fails with 403
+        st, _, _ = hog.request(
+            "POST",
+            f"/v1/tickets/{t2_ref}/assign",
+            json_body={"assignee": "deployer", "checker": "dev"},
+            headers={"X-Hogman-Peer-Id": OWNER_PEER},
+        )
+        self.assertEqual(st, 403)
+        # X claims and tries to submit with W as checker -> 403
+        st, _, _ = hog.request(
+            "POST", f"/v1/tickets/{t2_ref}/claim", json_body={}, headers={"X-Hogman-Peer-Id": DEPLOY_PEER}
+        )
+        self.assertEqual(st, 200)
+        st, _, _ = hog.request(
+            "POST",
+            f"/v1/tickets/{t2_ref}/submit",
+            json_body={"checker": "dev", "summary_md": "Pass back to W"},
+            headers={"X-Hogman-Peer-Id": DEPLOY_PEER},
+        )
+        self.assertEqual(st, 403)
+        # X submits to reviewer; if checker were forced to dev in DB, verify as W still fails with 403
+        st, _, _ = hog.request(
+            "POST",
+            f"/v1/tickets/{t2_ref}/submit",
+            json_body={"checker": "reviewer", "summary_md": "Submit to reviewer"},
+            headers={"X-Hogman-Peer-Id": DEPLOY_PEER},
+        )
+        self.assertEqual(st, 200)
+        self.store._conn.execute("UPDATE tickets SET checker = 'dev' WHERE id = ?", (int(t2_ref.split("-")[1]),))
+        self.store._conn.commit()
+        st, _, _ = hog.request(
+            "POST",
+            f"/v1/tickets/{t2_ref}/verify",
+            json_body={"verdict": "pass"},
+            headers={"X-Hogman-Peer-Id": DEV_PEER},
+        )
+        self.assertEqual(st, 403)
+
 
 class TestHogmanWakeWatcher(unittest.TestCase):
     def test_pinned_sender_disjoint_ownership_and_subprocess_delete_after_exec(self) -> None:
@@ -1070,6 +1224,391 @@ class TestHogmanWakeWatcher(unittest.TestCase):
             mock.patch("shutil.which", return_value="/usr/local/bin/hogman"),
         ):
             self.assertEqual(resolve_hogman_bin(), "/usr/local/bin/hogman")
+
+
+def _load_migrate_trim_module() -> Any:
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "migrate_trim.py"
+    spec = importlib.util.spec_from_file_location("penhq_migrate_trim", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_LEGACY_PRE_TRIM_SCHEMA_SQL = """
+CREATE TABLE org_members (
+    handle TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'agent',
+    role TEXT NOT NULL DEFAULT 'worker',
+    summary TEXT NOT NULL DEFAULT '',
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    projects_json TEXT NOT NULL DEFAULT '["*"]',
+    dnd_until REAL,
+    dnd_reason TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE projects (
+    slug TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    brief_md TEXT NOT NULL DEFAULT '',
+    repo_urls_json TEXT NOT NULL DEFAULT '[]',
+    brief_version INTEGER NOT NULL DEFAULT 1,
+    next_log_seq INTEGER NOT NULL DEFAULT 1,
+    archived INTEGER NOT NULL DEFAULT 0,
+    updated_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_slug TEXT NOT NULL REFERENCES projects(slug),
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body_md TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    priority TEXT NOT NULL DEFAULT 'normal',
+    requester TEXT NOT NULL,
+    assignee TEXT,
+    checker TEXT,
+    claimed_by TEXT,
+    claimed_peer_id TEXT,
+    lease_expires_at REAL,
+    stale_after_s INTEGER NOT NULL DEFAULT 1800,
+    stale_nudged_at REAL,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    options_json TEXT NOT NULL DEFAULT '[]',
+    decision_option TEXT,
+    resolution_md TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    closed_at TEXT
+);
+CREATE INDEX idx_tickets_project_status ON tickets(project_slug, status);
+CREATE INDEX idx_tickets_assignee_status ON tickets(assignee, status);
+CREATE INDEX idx_tickets_checker_status ON tickets(checker, status);
+CREATE TABLE ticket_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+    actor TEXT NOT NULL,
+    actor_peer_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    body_md TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_ticket_events_ticket ON ticket_events(ticket_id, seq);
+CREATE TABLE decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_slug TEXT NOT NULL REFERENCES projects(slug),
+    title TEXT NOT NULL,
+    rationale_md TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    superseded_by INTEGER REFERENCES decisions(id),
+    ticket_id INTEGER REFERENCES tickets(id),
+    decided_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_decisions_project_status ON decisions(project_slug, status);
+CREATE TABLE log_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_slug TEXT NOT NULL REFERENCES projects(slug),
+    seq INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'note',
+    body_md TEXT NOT NULL,
+    to_json TEXT NOT NULL DEFAULT '[]',
+    ticket_id INTEGER REFERENCES tickets(id),
+    created_at TEXT NOT NULL,
+    UNIQUE(project_slug, seq)
+);
+CREATE INDEX idx_log_entries_project_seq ON log_entries(project_slug, seq);
+CREATE TABLE cursors (
+    handle TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    read_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(handle, project_slug)
+);
+CREATE TABLE artifacts (
+    id TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    project_slug TEXT NOT NULL REFERENCES projects(slug),
+    ticket_id INTEGER REFERENCES tickets(id),
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    uploaded_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_artifacts_ticket ON artifacts(ticket_id);
+CREATE TABLE wake_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_handle TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    project_slug TEXT,
+    ticket_id INTEGER,
+    payload_json TEXT NOT NULL,
+    delivered_peers INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    error TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_wake_log_created ON wake_log(id DESC);
+CREATE VIRTUAL TABLE search_fts USING fts5(
+    doc_key UNINDEXED,
+    entity_type UNINDEXED,
+    project_slug UNINDEXED,
+    ref UNINDEXED,
+    title,
+    body
+);
+"""
+
+
+class TestPenHQTrimMigration(unittest.TestCase):
+    def _build_legacy_db(self, db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(_LEGACY_PRE_TRIM_SCHEMA_SQL)
+            now = "2027-01-01T00:00:00Z"
+            conn.execute(
+                """
+                INSERT INTO org_members (handle, kind, role, summary, capabilities_json, projects_json, dnd_until, dnd_reason, updated_at)
+                VALUES ('alice', 'human', 'owner', 'Owner', '[]', '["*"]', 1899999999.0, 'sleep', ?),
+                       ('dev', 'agent', 'worker', 'Builder', '["python"]', '["core"]', NULL, NULL, ?),
+                       ('reviewer', 'agent', 'checker', 'Auditor', '["sec"]', '["*"]', NULL, NULL, ?)
+                """,
+                (now, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO projects (slug, name, purpose, brief_md, repo_urls_json, brief_version, next_log_seq, archived, updated_by, created_at, updated_at)
+                VALUES ('core', 'Core', 'Main workspace', 'Current brief', '["https://example.invalid/repo"]', 7, 3, 0, 'alice', ?, ?)
+                """,
+                (now, now),
+            )
+            # 6 tickets covering every legacy shape: claimed, blocked_human, canceled human_approval,
+            # done human_approval with decision_option, done work with NULL assignee, and plain open work.
+            conn.executemany(
+                """
+                INSERT INTO tickets (
+                    id, project_slug, kind, title, body_md, status, priority, requester, assignee,
+                    checker, claimed_by, claimed_peer_id, lease_expires_at, stale_after_s, stale_nudged_at,
+                    depends_on_json, options_json, decision_option, resolution_md, version, created_at, updated_at, closed_at
+                ) VALUES (?, 'core', ?, ?, ?, ?, 'normal', ?, ?, ?, ?, ?, ?, 1800, NULL, ?, ?, ?, ?, 1, ?, ?, ?)
+                """,
+                [
+                    (1, "work", "Active claimed task", "Work body", "claimed", "alice", "dev", "reviewer", "dev", DEV_PEER, 1899999999.0, "[]", "[]", None, None, now, now, None),
+                    (2, "human_approval", "Approve pricing direction", "Original prompt", "blocked_human", "dev", "alice", None, None, None, None, "[]", '["Approve", "Defer"]', None, None, now, now, None),
+                    (3, "human_approval", "Already canceled gate", "Old gate", "canceled", "dev", "alice", None, None, None, None, "[]", '["Yes", "No"]', None, "Canceled by owner", now, now, now),
+                    (4, "human_approval", "Already approved gate", "Approved gate", "done", "dev", "alice", None, None, None, None, "[]", '["Option A", "Option B"]', "Option A", "Ship it", now, now, now),
+                    (5, "work", "Legacy unassigned done ticket", "Imported item", "done", "reviewer", None, None, None, None, None, "[1]", "[]", None, "Done in PR #1", now, now, now),
+                    (6, "work", "Plain open ticket", "Regular body", "open", "alice", "dev", "reviewer", None, None, None, "[]", "[]", None, None, now, now, None),
+                ],
+            )
+            # Simulate a higher historical sqlite_sequence (e.g. T-10 existed once) to prove sequence preservation.
+            conn.execute("UPDATE sqlite_sequence SET seq = 10 WHERE name = 'tickets'")
+
+            conn.executemany(
+                """
+                INSERT INTO ticket_events (ticket_id, actor, actor_peer_id, event_type, body_md, meta_json, created_at)
+                VALUES (?, ?, ?, ?, ?, '{}', ?)
+                """,
+                [
+                    (1, "alice", OWNER_PEER, "created", "", now),
+                    (1, "dev", DEV_PEER, "claimed", "", now),
+                    (2, "dev", DEV_PEER, "created", "Original prompt", now),
+                    (3, "alice", OWNER_PEER, "canceled", "Canceled by owner", now),
+                    (4, "alice", OWNER_PEER, "approved", "Ship it", now),
+                    (5, "reviewer", REVIEW_PEER, "created", "", now),
+                    (6, "alice", OWNER_PEER, "created", "", now),
+                ],
+            )
+            conn.executemany(
+                """
+                INSERT INTO decisions (id, project_slug, title, rationale_md, status, superseded_by, ticket_id, decided_by, created_at)
+                VALUES (?, 'core', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (1, "Initial architecture", "Start simple.", "superseded", 2, None, "alice", now),
+                    (2, "SQLite WAL + FTS5", "Single-file ACID audit trail.", "active", None, 1, "alice", now),
+                    (135, "Keep audit trail intact", "Never drop decisions.", "active", None, None, "reviewer", now),
+                ],
+            )
+            conn.executemany(
+                """
+                INSERT INTO log_entries (project_slug, seq, author, kind, body_md, to_json, ticket_id, created_at)
+                VALUES ('core', ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (1, "alice", "milestone", "Launched core project", '["dev"]', 1, now),
+                    (2, "dev", "note", "Waiting on pricing gate", '["alice"]', 2, now),
+                ],
+            )
+            conn.execute(
+                "INSERT INTO cursors (handle, project_slug, read_seq, updated_at) VALUES ('dev', 'core', 1, ?)",
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO artifacts (id, sha256, project_slug, ticket_id, filename, content_type, byte_len, uploaded_by, created_at)
+                VALUES ('art1', 'deadbeef', 'core', 1, 'spec.md', 'text/markdown', 42, 'dev', ?)
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO wake_log (target_handle, reason, project_slug, ticket_id, payload_json, delivered_peers, status, error, created_at)
+                VALUES ('dev', 'ticket_assigned', 'core', 1, '{}', 1, 'sent', NULL, ?)
+                """,
+                (now,),
+            )
+            conn.executemany(
+                "INSERT INTO search_fts (doc_key, entity_type, project_slug, ref, title, body) VALUES (?, ?, 'core', ?, ?, ?)",
+                [
+                    ("ticket:1", "ticket", "T-1", "Active claimed task", "Work body"),
+                    ("ticket:2", "ticket", "T-2", "Approve pricing direction", "Original prompt"),
+                    ("ticket:3", "ticket", "T-3", "Already canceled gate", "Old gate"),
+                    ("ticket:4", "ticket", "T-4", "Already approved gate", "Approved gate"),
+                    ("ticket:5", "ticket", "T-5", "Legacy unassigned done ticket", "Imported item"),
+                    ("ticket:6", "ticket", "T-6", "Plain open ticket", "Regular body"),
+                    ("decision:1", "decision", "D-1", "Initial architecture", "Start simple."),
+                    ("decision:2", "decision", "D-2", "SQLite WAL + FTS5", "Single-file ACID audit trail."),
+                    ("decision:135", "decision", "D-135", "Keep audit trail intact", "Never drop decisions."),
+                    ("log:1", "log", "#1", "core #1 by @alice", "Launched core project"),
+                    ("log:2", "log", "#2", "core #2 by @dev", "Waiting on pricing gate"),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_scripted_migration_preserves_audit_trail_and_is_reversible(self) -> None:
+        mig = _load_migrate_trim_module()
+        with tempfile.TemporaryDirectory(prefix="penhq-mig-test-") as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            db_path = data_dir / "penhq.sqlite"
+            backup_path = root / "penhq.sqlite.bak-pre-trim"
+            self._build_legacy_db(db_path)
+
+            # 1. Unmigrated DB MUST fail closed if PenHQStore tries to open it directly.
+            with self.assertRaises(RuntimeError) as ctx:
+                PenHQStore(data_dir)
+            self.assertIn("migrate_trim.py", str(ctx.exception))
+
+            # 2. Dry run reports planned changes and leaves both DB and backup untouched.
+            dry = mig.migrate_db(db_path, backup_path=backup_path, dry_run=True)
+            self.assertEqual(dry["status"], "dry_run")
+            self.assertTrue(dry["plan"]["needs_migration"])
+            self.assertEqual(dry["plan"]["claimed_ticket_ids"], [1])
+            self.assertEqual(dry["plan"]["blocked_human_ticket_ids"], [2])
+            self.assertEqual(dry["plan"]["null_assignee_ticket_ids"], [5])
+            self.assertFalse(backup_path.exists())
+
+            # 3. Live migration creates verified 0600 backup and migrates cleanly inside one transaction.
+            res = mig.migrate_db(db_path, backup_path=backup_path)
+            self.assertEqual(res["status"], "migrated")
+            self.assertTrue(backup_path.is_file())
+            self.assertEqual(stat.S_IMODE(backup_path.stat().st_mode), 0o600)
+            self.assertEqual(res["counts_before"], res["counts_after"])
+            self.assertEqual(res["decisions_verified_identical"], 3)
+            self.assertEqual(res["counts_after"]["tickets"], 6)
+            self.assertEqual(res["counts_after"]["ticket_events"], 7)
+            self.assertEqual(res["counts_after"]["decisions"], 3)
+            self.assertEqual(res["counts_after"]["log_entries"], 2)
+            self.assertEqual(res["counts_after"]["search_fts"], 11)
+            self.assertEqual(res["sequences_after"]["tickets"], 10)
+            self.assertEqual(res["sequences_after"]["decisions"], 135)
+
+            # 4. Schema has zero *_new leaks and passes FK + integrity checks.
+            conn = sqlite3.connect(str(db_path))
+            try:
+                ddl_sql = "\n".join(
+                    str(r[0]) for r in conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall()
+                )
+                self.assertNotIn("_new", ddl_sql)
+                self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+                self.assertEqual([r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()], ["ok"])
+            finally:
+                conn.close()
+
+            # 5. Idempotency: running migrate_db again is a no-op.
+            again = mig.migrate_db(db_path, backup_path=backup_path)
+            self.assertEqual(again["status"], "already_migrated")
+
+            # 6. Refuses to overwrite an existing backup on a second legacy DB.
+            legacy_copy = root / "legacy_copy.sqlite"
+            shutil.copy2(backup_path, legacy_copy)
+            with self.assertRaises(FileExistsError):
+                mig.migrate_db(legacy_copy, backup_path=backup_path)
+
+            # 7. Migrated DB opens and operates cleanly in PenHQStore!
+            store = PenHQStore(data_dir)
+            try:
+                t1 = store.get_ticket("T-1")
+                self.assertEqual(t1["status"], "in_progress")
+                self.assertEqual(t1["assignee"], "dev")
+
+                t2 = store.get_ticket("T-2")
+                self.assertEqual(t2["status"], "open")
+                self.assertIn("Migrated from blocked_human (human_approval) -> open", t2["body_md"])
+                self.assertIn("Approve, Defer", t2["body_md"])
+
+                t3 = store.get_ticket("T-3")
+                self.assertEqual(t3["status"], "canceled")
+
+                t4 = store.get_ticket("T-4")
+                self.assertEqual(t4["status"], "done")
+                self.assertIn("[Selected option: Option A]", t4["resolution_md"])
+
+                t5 = store.get_ticket("T-5")
+                self.assertEqual(t5["status"], "done")
+                self.assertEqual(t5["assignee"], "reviewer")
+
+                # Decisions D-1, D-2, D-135 preserved intact
+                all_decs = store.list_decisions(project_slug="core", include_superseded=True)
+                self.assertEqual([d["ref"] for d in all_decs], ["D-135", "D-2", "D-1"])
+
+                # FTS5 finds the migrated note and old logs
+                self.assertTrue(any(h["ref"] == "T-2" for h in store.search("Defer")))
+                self.assertTrue(any(h["ref"] == "#1" for h in store.search("Launched")))
+
+                # Sticky inbox shows migrated T-2 for alice
+                alice_inbox = store.get_inbox(handle="alice")
+                self.assertEqual([t["ref"] for t in alice_inbox["assigned_tickets"]], ["T-2"])
+
+                # Creating a new ticket respects preserved sqlite_sequence (10 -> T-11)
+                new_tk, _ = store.create_ticket(
+                    project_slug="core",
+                    title="Post-migration ticket",
+                    actor="alice",
+                    actor_peer_id=OWNER_PEER,
+                    assignee="dev",
+                )
+                self.assertEqual(new_tk["ref"], "T-11")
+            finally:
+                store.close()
+
+            # 8. Reversibility: restoring backup_path recovers the exact pre-migration legacy schema & rows.
+            for suffix in ("-wal", "-shm"):
+                Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+            shutil.copy2(backup_path, db_path)
+            rev_conn = sqlite3.connect(str(db_path))
+            try:
+                rev_plan = mig.inspect_db(rev_conn)
+                self.assertTrue(rev_plan["needs_migration"])
+                self.assertTrue(rev_plan["has_artifacts_table"])
+                self.assertEqual(rev_plan["claimed_ticket_ids"], [1])
+                self.assertEqual(rev_plan["blocked_human_ticket_ids"], [2])
+                self.assertEqual(rev_plan["counts"]["decisions"], 3)
+                self.assertEqual(rev_plan["counts"]["tickets"], 6)
+                self.assertEqual(rev_plan["counts"]["ticket_events"], 7)
+            finally:
+                rev_conn.close()
 
 
 if __name__ == "__main__":

@@ -299,7 +299,54 @@ class PenHQStore:
         self._conn.execute("PRAGMA busy_timeout=5000")
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
+            self._verify_schema_compatible_locked()
             self._conn.commit()
+
+    def _verify_schema_compatible_locked(self) -> None:
+        """Fail closed if pointed at an unmigrated legacy database."""
+        expected_absent = {
+            "org_members": {"dnd_until", "dnd_reason"},
+            "projects": {"brief_version"},
+            "tickets": {
+                "kind",
+                "lease_expires_at",
+                "stale_after_s",
+                "stale_nudged_at",
+                "depends_on_json",
+                "options_json",
+                "decision_option",
+            },
+            "log_entries": {"kind"},
+        }
+        legacy_hits: list[str] = []
+        for table, dropped in expected_absent.items():
+            cols = {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            found = sorted(cols & dropped)
+            if found:
+                legacy_hits.append(f"{table}({','.join(found)})")
+        has_artifacts = (
+            self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone()
+            is not None
+        )
+        if has_artifacts:
+            legacy_hits.append("table:artifacts")
+        bad_status = self._conn.execute(
+            "SELECT status FROM tickets WHERE status NOT IN ('open', 'in_progress', 'in_review', 'done', 'canceled') LIMIT 1"
+        ).fetchone()
+        if bad_status is not None:
+            legacy_hits.append(f"ticket_status:{bad_status['status']}")
+        null_assignee = self._conn.execute(
+            "SELECT id FROM tickets WHERE assignee IS NULL OR TRIM(assignee) = '' LIMIT 1"
+        ).fetchone()
+        if null_assignee is not None:
+            legacy_hits.append(f"ticket_null_assignee:T-{null_assignee['id']}")
+        if legacy_hits:
+            self._conn.close()
+            raise RuntimeError(
+                "Unmigrated legacy Pen HQ database detected "
+                f"({'; '.join(legacy_hits)}). "
+                f"Run penhq/scripts/migrate_trim.py --db {self.db_path} before starting Pen HQ."
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -665,6 +712,25 @@ class PenHQStore:
             (ticket_id, actor, actor_peer_id, event_type, body_md, json.dumps(meta or {}), now_iso),
         )
 
+    def _prior_worker_identities_locked(self, ticket_id: int) -> tuple[set[str], set[str]]:
+        """Return (handles, peer_ids) for every actor who ever claimed or submitted this ticket."""
+        rows = self._conn.execute(
+            """
+            SELECT actor, actor_peer_id
+            FROM ticket_events
+            WHERE ticket_id = ? AND event_type IN ('claimed', 'submitted')
+            """,
+            (ticket_id,),
+        ).fetchall()
+        handles: set[str] = set()
+        peer_ids: set[str] = set()
+        for r in rows:
+            if r["actor"]:
+                handles.add(str(r["actor"]))
+            if r["actor_peer_id"]:
+                peer_ids.add(str(r["actor_peer_id"]))
+        return handles, peer_ids
+
     def create_ticket(
         self,
         *,
@@ -886,8 +952,13 @@ class PenHQStore:
             eff_checker = clean_checker or row["checker"]
             if not eff_checker:
                 raise ValidationError("checker is required when submitting a ticket for review")
-            if eff_checker in (clean_actor, row["assignee"], row["claimed_by"]):
-                raise ForbiddenError(f"@{eff_checker} cannot review work owned/submitted by themselves")
+            prior_handles, prior_peer_ids = self._prior_worker_identities_locked(tid)
+            worker_handles = {h for h in (clean_actor, row["assignee"], row["claimed_by"]) if h} | prior_handles
+            worker_peers = ({row["claimed_peer_id"]} if row["claimed_peer_id"] else set()) | prior_peer_ids
+            if eff_checker in worker_handles or (
+                eff_checker == clean_actor and actor_peer_id and actor_peer_id in worker_peers
+            ):
+                raise ForbiddenError(f"@{eff_checker} cannot review work owned, claimed, or submitted by themselves")
 
             self._conn.execute(
                 """
@@ -950,10 +1021,11 @@ class PenHQStore:
                     f"Ticket T-{tid} must be in 'in_review' status to verify (current: {row['status']})",
                     current=self._serialize_ticket_locked(row),
                 )
-            # Hard owner != checker separation (both handle AND peer_id!)
-            if clean_actor in (row["assignee"], row["claimed_by"]) or (
-                row["claimed_peer_id"] and actor_peer_id and row["claimed_peer_id"] == actor_peer_id
-            ):
+            # Hard owner != checker separation across current state AND full ticket event history (handle + peer_id)
+            prior_handles, prior_peer_ids = self._prior_worker_identities_locked(tid)
+            worker_handles = {h for h in (row["assignee"], row["claimed_by"]) if h} | prior_handles
+            worker_peers = ({row["claimed_peer_id"]} if row["claimed_peer_id"] else set()) | prior_peer_ids
+            if clean_actor in worker_handles or (actor_peer_id and actor_peer_id in worker_peers):
                 raise ForbiddenError(f"Self-verification forbidden on T-{tid} (owner != checker)")
             if row["checker"] and row["checker"] != clean_actor:
                 raise ForbiddenError(f"Ticket T-{tid} is assigned to checker @{row['checker']}")
@@ -1042,10 +1114,16 @@ class PenHQStore:
                 raise ConflictError(
                     f"Ticket T-{tid} is already {row['status']}", current=self._serialize_ticket_locked(row)
                 )
-            if row["checker"] and row["checker"] != clean_actor:
-                raise ForbiddenError(
-                    f"Ticket T-{tid} has designated checker @{row['checker']}; submit for review instead of self-closing"
-                )
+            if row["checker"]:
+                if row["checker"] != clean_actor:
+                    raise ForbiddenError(
+                        f"Ticket T-{tid} has designated checker @{row['checker']}; submit for review instead of self-closing"
+                    )
+                prior_handles, prior_peer_ids = self._prior_worker_identities_locked(tid)
+                worker_handles = {h for h in (row["assignee"], row["claimed_by"]) if h} | prior_handles
+                worker_peers = ({row["claimed_peer_id"]} if row["claimed_peer_id"] else set()) | prior_peer_ids
+                if clean_actor in worker_handles or (actor_peer_id and actor_peer_id in worker_peers):
+                    raise ForbiddenError(f"Self-verification forbidden on T-{tid} (owner != checker)")
             clean_res = resolution_md.strip()[:8000]
             self._conn.execute(
                 """
@@ -1164,6 +1242,21 @@ class PenHQStore:
             if effective_checker and clean_assignee == effective_checker:
                 raise ValidationError("checker must be different from assignee (owner != checker)")
 
+            prior_handles, prior_peer_ids = self._prior_worker_identities_locked(tid)
+            worker_handles = set(prior_handles)
+            if row["claimed_by"]:
+                worker_handles.add(str(row["claimed_by"]))
+            worker_peers = set(prior_peer_ids)
+            if row["claimed_peer_id"]:
+                worker_peers.add(str(row["claimed_peer_id"]))
+            if effective_checker and (
+                effective_checker in worker_handles
+                or (effective_checker == clean_actor and actor_peer_id and actor_peer_id in worker_peers)
+            ):
+                raise ForbiddenError(
+                    f"@{effective_checker} cannot be assigned as checker on T-{tid} after claiming or submitting work on it"
+                )
+
             prev_assignee = row["assignee"]
             next_status = str(row["status"])
             next_claimed_by = row["claimed_by"]
@@ -1172,8 +1265,6 @@ class PenHQStore:
                 next_status = "open"
                 next_claimed_by = None
                 next_claimed_peer_id = None
-            elif next_claimed_by and effective_checker and next_claimed_by == effective_checker:
-                raise ValidationError("checker must be different from claimed_by (owner != checker)")
 
             self._conn.execute(
                 """
