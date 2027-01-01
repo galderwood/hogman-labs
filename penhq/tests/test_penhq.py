@@ -518,7 +518,12 @@ class TestPenHQDualSocketServerAndWakes(unittest.TestCase):
             ("POST", "/v1/tickets/T-1/approve"),
             ("POST", "/ui/tickets/T-1/approve"),
         ):
-            st, _, _ = hog.request(method, removed_path, json_body={}, headers={"X-Hogman-Peer-Id": OWNER_PEER})
+            st, _, _ = hog.request(
+                method,
+                removed_path,
+                json_body=({} if method == "POST" else None),
+                headers={"X-Hogman-Peer-Id": OWNER_PEER},
+            )
             self.assertEqual(st, 404, f"{method} {removed_path} should be removed (404)")
 
     def test_self_peer_is_skipped_on_wake(self) -> None:

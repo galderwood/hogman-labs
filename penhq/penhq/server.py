@@ -383,6 +383,16 @@ def _make_handler(
             content_type: str,
             extra_headers: dict[str, str] | None = None,
         ) -> None:
+            if close_after_response and not getattr(self, "_body_consumed", False):
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is not None:
+                    try:
+                        n = int(raw_len.strip())
+                    except ValueError:
+                        n = 0
+                    if 0 < n <= 65536:
+                        self.rfile.read(n)
+                        self._body_consumed = True
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -417,6 +427,7 @@ def _make_handler(
             self._send_json(status, payload)
 
         def _read_body(self, max_bytes: int = MAX_JSON_BODY_BYTES) -> bytes:
+            self._body_consumed = True
             raw_len = self.headers.get("Content-Length")
             if raw_len is None:
                 return b""
@@ -467,6 +478,7 @@ def _make_handler(
                 raise ForbiddenError(str(exc)) from exc
 
         def _dispatch(self, method: str) -> None:
+            self._body_consumed = False
             parsed = urlparse(self.path)
             path = unquote(parsed.path).rstrip("/") or "/"
             qs = parse_qs(parsed.query)
